@@ -1,0 +1,73 @@
+image:
+  repository: ghcr.io/tempoxyz/nanocloud
+  tag: ""
+  pullPolicy: IfNotPresent
+handImage:
+  repository: ghcr.io/tempoxyz/nanocloud-hand
+  tag: ""
+imagePullSecrets: []
+
+parts: 32
+
+api:
+  replicas: 3
+  listenPort: 8080
+  lingerMs: 2000
+  terminationGracePeriodSeconds: 30
+  chaos: false
+  extraArgs: {}
+  resources:
+    requests: {cpu: 500m, memory: 256Mi}
+    limits: {memory: 512Mi}
+  pdb:
+    minAvailable: 2
+  autoscaling:
+    enabled: false
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+hands:
+  mode: sandboxless
+  max: 64
+  runMs: 30000
+  idleMs: 300000
+  pool: 8
+  kata:
+    namespace: nanocloud-hands
+    createNamespace: true
+    runtimeClassName: kata
+    port: 8090
+    cpu: "1"
+    memory: 1Gi
+    storage: 1Gi
+    storageClassName: ""
+    privileged: true
+    startMs: 180000
+    quota:
+      pods: "64"
+      cpu: "64"
+      memory: 64Gi
+      storage: 128Gi
+    admissionPolicy: true
+    networkPolicy: true
+
+postgres:
+  enabled: true
+  image: postgres:19
+  database: nanocloud
+  user: nanocloud
+  password: ""
+  storage: 20Gi
+  storageClassName: ""
+  maxConnections: 400
+  resources:
+    requests: {cpu: "1", memory: 1Gi}
+    limits: {memory: 2Gi}
+
+externalDatabase:
+  existingSecret: ""
+  secretKey: DATABASE_URL

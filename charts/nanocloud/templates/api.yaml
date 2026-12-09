@@ -1,0 +1,173 @@
+{{- $name := include "nanocloud.name" . }}
+{{- $kata := eq .Values.hands.mode "kata" }}
+{{- if not (has .Values.hands.mode (list "sandboxless" "kata")) }}{{ fail "hands.mode must be sandboxless or kata" }}{{ end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+automountServiceAccountToken: {{ $kata }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "nanocloud.apiSelector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.api.autoscaling.enabled }}
+  replicas: {{ .Values.api.replicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {{- include "nanocloud.apiSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "nanocloud.labels" . | nindent 8 }}
+        {{- include "nanocloud.apiSelector" . | nindent 8 }}
+        sidecar.istio.io/inject: "false"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.api.listenPort }}"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: {{ $kata }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: migrate
+          image: {{ include "nanocloud.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate", "parts={{ .Values.parts }}"]
+          env:
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+      containers:
+        - name: api
+          image: {{ include "nanocloud.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - listen=0.0.0.0:{{ .Values.api.listenPort }}
+            - parts={{ .Values.parts }}
+            - linger_ms={{ .Values.api.lingerMs }}
+            - hands={{ .Values.hands.mode }}
+            - hands_max={{ .Values.hands.max }}
+            - hands_pool={{ .Values.hands.pool }}
+            - run_ms={{ .Values.hands.runMs }}
+            - hand_idle_ms={{ .Values.hands.idleMs }}
+            {{- if $kata }}
+            - hands_namespace={{ .Values.hands.kata.namespace }}
+            - hand_image={{ include "nanocloud.handImage" . }}
+            - runtime_class={{ .Values.hands.kata.runtimeClassName }}
+            - hand_port={{ .Values.hands.kata.port }}
+            - hand_cpu={{ .Values.hands.kata.cpu }}
+            - hand_memory={{ .Values.hands.kata.memory }}
+            - hand_storage={{ .Values.hands.kata.storage }}
+            {{- with .Values.hands.kata.storageClassName }}
+            - hand_storage_class={{ . }}
+            {{- end }}
+            - hand_privileged={{ ternary 1 0 .Values.hands.kata.privileged }}
+            - hand_start_ms={{ .Values.hands.kata.startMs }}
+            {{- end }}
+            {{- range $key, $value := .Values.api.extraArgs }}
+            - {{ $key }}={{ $value }}
+            {{- end }}
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: NANOCLOUD_ADVERTISE
+              value: "$(POD_IP):{{ .Values.api.listenPort }}"
+            - name: NANOCLOUD_CHAOS
+              value: {{ ternary "1" "0" .Values.api.chaos | quote }}
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+          ports:
+            - {name: http, containerPort: {{ .Values.api.listenPort }}}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 1
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources: {{- toYaml .Values.api.resources | nindent 12 }}
+      {{- with .Values.api.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.api.affinity }}
+      affinity: {{- toYaml .Values.api.affinity | nindent 8 }}
+      {{- else }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "nanocloud.apiSelector" . | nindent 14 }}
+      {{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.api.pdb.minAvailable }}
+  selector:
+    matchLabels: {{- include "nanocloud.apiSelector" . | nindent 6 }}
+{{- if .Values.api.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: {{ $name }}}
+  minReplicas: {{ .Values.api.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.api.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: {{ .Values.api.autoscaling.targetCPUUtilizationPercentage }}}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+{{- end }}

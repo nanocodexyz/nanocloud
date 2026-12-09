@@ -1,0 +1,8 @@
+nanocloud {{ .Chart.AppVersion }}: {{ .Values.api.replicas }} API replicas over {{ .Values.parts }} partitions, hands={{ .Values.hands.mode }}.
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "nanocloud.name" . }} 8080:80
+  curl -s -XPOST localhost:8080/scope/demo/append -d '{"k":"greeting","v":"hello"}'
+  curl -s -XPOST localhost:8080/scope/demo/run -d '{"k":"r1","v":"echo hi > f; cat f"}'
+  curl -s localhost:8080/scope/demo
+
+parts is fixed at install: changing it remaps scopes to different partitions.

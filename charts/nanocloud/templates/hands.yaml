@@ -1,0 +1,174 @@
+{{- if eq .Values.hands.mode "kata" }}
+{{- $name := include "nanocloud.name" . }}
+{{- $ns := .Values.hands.kata.namespace }}
+{{- if .Values.hands.kata.createNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    {{- include "nanocloud.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: privileged
+    istio.io/dataplane-mode: none
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: nanocloud-hands
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: nanocloud-hand
+  ports:
+    - {name: hand, port: {{ .Values.hands.kata.port }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-hands
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "create", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-hands
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-hands
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: nanocloud-hands
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  hard:
+    pods: {{ .Values.hands.kata.quota.pods | quote }}
+    limits.cpu: {{ .Values.hands.kata.quota.cpu | quote }}
+    limits.memory: {{ .Values.hands.kata.quota.memory | quote }}
+    requests.storage: {{ .Values.hands.kata.quota.storage | quote }}
+{{- if .Values.hands.kata.admissionPolicy }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-hands-kata-only
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == '{{ .Values.hands.kata.runtimeClassName }}'"
+      message: "pods in the hands namespace must run under the kata runtime class"
+    - expression: "!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC)"
+      message: "hands may not share host namespaces"
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+      message: "hands may not mount host paths"
+    - expression: "object.spec.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
+      message: "hands may not bind host ports"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-hands-kata-only
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}-hands-kata-only
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+{{- end }}
+{{- if .Values.hands.kata.networkPolicy }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-by-default
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hands-from-api
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nanocloud-hand
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels: {{- include "nanocloud.apiSelector" . | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ .Values.hands.kata.port }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hands-egress
+  namespace: {{ $ns }}
+  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nanocloud-hand
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"]
+        - ipBlock:
+            cidr: ::/0
+            except: ["fc00::/7", "fe80::/10"]
+{{- end }}
+{{- end }}

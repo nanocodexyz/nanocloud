@@ -1,0 +1,365 @@
+mod body;
+mod drive;
+mod hand;
+mod hands;
+mod http;
+mod replica;
+
+use std::{collections::BTreeMap, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
+
+use nanocode_durability_core::{Sql, SqlStatement};
+use nanocode_partitions::Partition;
+use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
+use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
+use nanocode_workspace_fs::{Caps, SqlStore, Store};
+
+const USAGE: &str = "nanocloud migrate [URL] [parts=N role_timeouts=1] | serve [URL] [listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= kill=PID|http@S victim=ADDR | handoff=ADDR@S]";
+const MEMBERS_CREATE: &str =
+    "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
+const MEMBERS_CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_member";
+const PARTS_DEFAULT: u64 = 32;
+const LEASE_MS_DEFAULT: u64 = 4_000;
+const PART_ROWS_MAX: u64 = 512;
+const LISTEN_DEFAULT: &str = "0.0.0.0:8080";
+const ENV_PREFIX: &str = "NANOCLOUD_";
+const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
+const RUN_MS_DEFAULT: u64 = 30_000;
+const CAPS: Caps = Caps {
+    file_bytes: 64 << 20,
+    workspace_bytes: 1 << 30,
+    paths: 1 << 20,
+    ops: 1 << 16,
+    path_bytes: 4_096,
+};
+const ROLE_TIMEOUTS: [&str; 3] = [
+    "ALTER ROLE CURRENT_USER SET statement_timeout = '15s'",
+    "ALTER ROLE CURRENT_USER SET lock_timeout = '5s'",
+    "ALTER ROLE CURRENT_USER SET idle_in_transaction_session_timeout = '15s'",
+];
+
+pub struct Options(BTreeMap<String, String>);
+
+impl Options {
+    pub fn number(&self, key: &str, default: u64) -> Result<u64, String> {
+        self.0.get(key).map_or(Ok(default), |value| {
+            value
+                .parse()
+                .map_err(|_| format!("{key}={value} is not a number"))
+        })
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    pub fn parts(&self) -> Result<NonZeroU32, String> {
+        let parts = self.number("parts", PARTS_DEFAULT)?;
+        u32::try_from(parts)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| format!("parts={parts} is not a partition count"))
+    }
+}
+
+pub fn pg(url: &str, connections: usize) -> Result<Arc<PgSql>, String> {
+    pg_limited(url, connections, PgLimits::default())
+}
+
+fn pg_within(url: &str, connections: usize, deadline: Duration) -> Result<Arc<PgSql>, String> {
+    let bounds = PgBounds {
+        statement: deadline,
+        lock: deadline,
+        idle_in_transaction: deadline,
+    };
+    let limits = PgLimits {
+        acquire: deadline / 2,
+        read: bounds,
+        write: bounds,
+        ..PgLimits::default()
+    };
+    pg_limited(url, connections, limits)
+}
+
+fn pg_limited(url: &str, connections: usize, limits: PgLimits) -> Result<Arc<PgSql>, String> {
+    let options = PgOptions::parse(url).map_err(|error| format!("bad url: {error}"))?;
+    let pool = PgPool::limited(options, connections, limits);
+    Ok(Arc::new(PgSql::reading(pool.clone(), pool)))
+}
+
+pub fn runtime(threads: u64) -> Result<nanocode_executor::Runtime, String> {
+    let threads = usize::try_from(threads).map_err(|_| "threads does not fit".to_owned())?;
+    nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .build()
+        .map_err(|error| format!("runtime: {error}"))
+}
+
+fn store(sql: &Arc<PgSql>) -> Arc<SqlParts<PgSql>> {
+    Arc::new(SqlParts::new(Arc::clone(sql)).with_notify(false))
+}
+
+fn migrate(url: &str, options: &Options) -> Result<(), String> {
+    let parts = options.parts()?;
+    let sql = pg(url, 1)?;
+    runtime(1)?.block_on(async {
+        PartedLog::new(store(&sql), parts)
+            .migrate()
+            .await
+            .map_err(|error| format!("migrate log: {error}"))?;
+        let mut statements = vec![SqlStatement {
+            sql: MEMBERS_CREATE,
+            params: Vec::new(),
+        }];
+        if options.number("role_timeouts", 1)? != 0 {
+            statements.extend(ROLE_TIMEOUTS.iter().map(|sql| SqlStatement {
+                sql,
+                params: Vec::new(),
+            }));
+        }
+        sql.transaction("nanocloud_migrate", &statements)
+            .await
+            .map_err(|error| format!("migrate members: {error}"))?;
+        SqlStore::migrate(&*sql)
+            .await
+            .map_err(|error| format!("migrate workspaces: {error}"))?;
+        println!("migrated parts={parts}");
+        Ok(())
+    })
+}
+
+fn serve(url: &str, options: &Options) -> Result<(), String> {
+    let parts = options.parts()?;
+    let listen = options.text("listen").unwrap_or(LISTEN_DEFAULT).to_owned();
+    let advertise = match options.text("advertise") {
+        Some(advertise) => advertise.to_owned(),
+        None if listen.starts_with("0.0.0.0:") || listen.starts_with("[::]:") => {
+            return Err("serve on a wildcard listen needs advertise=HOST:PORT, the address peers forward to".to_owned());
+        }
+        None => listen.clone(),
+    };
+    let lease_ms = options.number("lease_ms", LEASE_MS_DEFAULT)?;
+    let size = |key: &str, default: u64| -> Result<usize, String> {
+        let value = options.number(key, default)?;
+        let value = usize::try_from(value).map_err(|_| format!("{key} does not fit"))?;
+        if value == 0 {
+            return Err(format!("{key} must be positive"));
+        }
+        Ok(value)
+    };
+    let limits = body::Limits {
+        scope_bytes_max: size("scope_bytes_max", 128)?,
+        key_bytes_max: size("key_bytes_max", 128)?,
+        value_bytes_max: size("value_bytes_max", 512)?,
+        scope_keys_max: size("scope_keys_max", 64)?,
+        scope_rows_max: options.number("scope_rows_max", 65_536)?,
+        log_page_rows: size("log_page_rows", 64)?,
+    };
+    let settings = replica::Settings {
+        listen: listen.clone(),
+        advertise: advertise.clone(),
+        linger_ms: options.number("linger_ms", 2_000)?,
+        idle_ms: options.number("idle_ms", 30_000)?,
+        chaos: options.number("chaos", 0)? != 0,
+        parts,
+        lease_ms,
+        member_ms: options.number("member_ms", 2_000)?,
+        grace_ms: options.number("grace_ms", 0)?,
+        tick_ms: options.number("tick_ms", 100)?,
+        renew_ms: options.number("renew_ms", lease_ms / 10)?,
+        renew_deadline_ms: options.number("renew_deadline_ms", lease_ms / 10)?,
+        batch: size("batch", PART_ROWS_MAX)?,
+        queue: size("queue", 4_096)?,
+        folds_max: size("folds_max", 1_024)?,
+        connections_max: size("connections_max", 256)?,
+        forwards_max: size("forwards_max", 64)?,
+        forward_idle: size("forward_idle", 8)?,
+        members_max: size("members_max", 64)?,
+        limits,
+    };
+    if settings.renew_ms + 2 * settings.renew_deadline_ms >= lease_ms {
+        return Err("renew_ms + 2 * renew_deadline_ms must stay under lease_ms".to_owned());
+    }
+    if settings.forward_idle > settings.forwards_max {
+        return Err("forward_idle must not exceed forwards_max".to_owned());
+    }
+    if settings.limits.scope_rows_max == 0 || settings.idle_ms == 0 {
+        return Err("scope_rows_max and idle_ms must be positive".to_owned());
+    }
+    eprintln!(
+        "nanocloud buffers input_bytes={} output_bytes={} connections_max={} forwards_max={} buffer_bytes={}",
+        settings.input_bytes(),
+        settings.output_bytes(),
+        settings.connections_max,
+        settings.forwards_max,
+        (settings.connections_max + settings.forwards_max)
+            * (settings.input_bytes() + settings.output_bytes()),
+    );
+    let hands = hands_settings(options, &settings, &size)?;
+    let data = pg(url, size("pool", 8)?)?;
+    let hands_sql = match hands.mode {
+        hands::Mode::Sandboxless => Some(pg(url, size("hands_pool", 8)?)?),
+        hands::Mode::Kata(_) => None,
+    };
+    let deadline = Duration::from_millis(settings.renew_deadline_ms.max(2));
+    let leases = pg_within(url, size("lease_pool", 2)?, deadline)?;
+    let members = pg_within(url, 1, deadline)?;
+    let log = Arc::new(PartedLog::fenced(store(&leases), parts, &advertise));
+    runtime(options.number("threads", 2)?)?.block_on(async {
+        let last = Partition(parts.get() - 1);
+        log.store()
+            .fence(last)
+            .await
+            .map_err(|error| format!("schema behind (run migrate parts={parts}): {error}"))?;
+        members
+            .transaction(
+                "nanocloud_check",
+                &[SqlStatement {
+                    sql: MEMBERS_CHECK,
+                    params: Vec::new(),
+                }],
+            )
+            .await
+            .map_err(|error| format!("schema behind (run migrate): {error}"))?;
+        let workspaces: Option<Arc<dyn Store>> = match hands_sql {
+            Some(sql) => {
+                let migrated = SqlStore::migrate(&*sql)
+                    .await
+                    .map_err(|error| format!("schema behind (run migrate): {error}"))?;
+                let host: Arc<dyn Sql> = sql;
+                Some(Arc::new(SqlStore::open(host, &migrated)))
+            }
+            None => None,
+        };
+        let hands = hands::Hands::new(hands, workspaces)?;
+        eprintln!(
+            "nanocloud serving on {listen} as {advertise} parts={parts} hands={} hands_max={}",
+            hands.mode(),
+            hands.settings().hands_max
+        );
+        let stores = replica::Stores {
+            data: store(&data),
+            members,
+            log,
+        };
+        replica::serve(stores, settings, hands).await
+    })
+}
+
+fn hands_settings(
+    options: &Options,
+    settings: &replica::Settings,
+    size: &dyn Fn(&str, u64) -> Result<usize, String>,
+) -> Result<hands::Settings, String> {
+    let text = |key: &str, default: &str| options.text(key).unwrap_or(default).to_owned();
+    let mode = match options.text("hands").unwrap_or("sandboxless") {
+        "sandboxless" => hands::Mode::Sandboxless,
+        "kata" => {
+            let port =
+                u16::try_from(options.number("hand_port", u64::from(hands::HAND_PORT_DEFAULT))?)
+                    .map_err(|_| "hand_port does not fit a port".to_owned())?;
+            let image = options
+                .text("hand_image")
+                .ok_or("hands=kata needs hand_image=")?
+                .to_owned();
+            hands::Mode::Kata(hands::Kata {
+                namespace: text("hands_namespace", "nanocloud-hands"),
+                runtime_class: text("runtime_class", "kata"),
+                image,
+                port,
+                cpu: text("hand_cpu", "1"),
+                memory: text("hand_memory", "1Gi"),
+                storage: text("hand_storage", "1Gi"),
+                storage_class: options
+                    .text("hand_storage_class")
+                    .filter(|class| !class.is_empty())
+                    .map(str::to_owned),
+                privileged: options.number("hand_privileged", 1)? != 0,
+                start_ms: options.number("hand_start_ms", 180_000)?,
+            })
+        }
+        other => return Err(format!("hands={other} is neither sandboxless nor kata")),
+    };
+    let run_ms = options.number("run_ms", RUN_MS_DEFAULT)?;
+    let idle_ms = options.number("hand_idle_ms", 300_000)?;
+    if run_ms == 0 || idle_ms == 0 {
+        return Err("run_ms and hand_idle_ms must be positive".to_owned());
+    }
+    let output_bytes = settings
+        .limits
+        .value_bytes_max
+        .checked_sub(body::RUN_RECORD_SYNTAX_BYTES + 1)
+        .filter(|bytes| *bytes > 0)
+        .ok_or("value_bytes_max leaves no room for run output")?;
+    Ok(hands::Settings {
+        mode,
+        hands_max: size("hands_max", 64)?,
+        run_ms,
+        idle_ms,
+        script_bytes: settings.limits.value_bytes_max,
+        output_bytes,
+        caps: CAPS,
+    })
+}
+
+fn hand(options: &Options) -> Result<(), String> {
+    let size = |key: &str, default: u64| -> Result<usize, String> {
+        let value = usize::try_from(options.number(key, default)?)
+            .map_err(|_| format!("{key} does not fit"))?;
+        if value == 0 {
+            return Err(format!("{key} must be positive"));
+        }
+        Ok(value)
+    };
+    let settings = hand::Settings {
+        listen: options
+            .text("listen")
+            .unwrap_or(HAND_LISTEN_DEFAULT)
+            .to_owned(),
+        root: options.text("root").unwrap_or(hands::WORK).into(),
+        run_ms: options.number("run_ms", RUN_MS_DEFAULT)?,
+        script_bytes: size("script_bytes", 512)?,
+        output_bytes: size("output_bytes", 487)?,
+        connections_max: size("connections_max", 4)?,
+    };
+    if settings.run_ms == 0 {
+        return Err("run_ms must be positive".to_owned());
+    }
+    runtime(1)?.block_on(hand::serve(settings))
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    let mut url = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty());
+    let mut values = BTreeMap::new();
+    for (key, value) in std::env::vars() {
+        if let Some(key) = key.strip_prefix(ENV_PREFIX) {
+            values.insert(key.to_ascii_lowercase(), value);
+        }
+    }
+    for arg in args {
+        match arg.split_once('=') {
+            Some((key, value)) if !arg.starts_with("postgres") && !arg.starts_with("http") => {
+                values.insert(key.to_owned(), value.to_owned());
+            }
+            _ => url = Some(arg),
+        }
+    }
+    let options = Options(values);
+    let result = match (command.as_str(), url) {
+        ("migrate", Some(url)) => migrate(&url, &options),
+        ("serve", Some(url)) => serve(&url, &options),
+        ("drive", Some(url)) => drive::run(&url, &options),
+        ("hand", _) => hand(&options),
+        _ => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nanocloud: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

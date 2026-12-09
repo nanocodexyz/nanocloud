@@ -1,0 +1,6 @@
+apiVersion: v2
+name: nanocloud
+description: Horizontally scalable Rust scope services on Postgres 19 with sandboxless or kata hands
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
