@@ -42,6 +42,7 @@ pub enum BodyError {
     Members,
     KeyBytes,
     ValueBytes,
+    BodyBytes,
 }
 
 impl BodyError {
@@ -53,6 +54,7 @@ impl BodyError {
             Self::Members => "body_members",
             Self::KeyBytes => "key_bytes",
             Self::ValueBytes => "value_bytes",
+            Self::BodyBytes => "body_bytes",
         }
     }
 }
@@ -126,6 +128,9 @@ impl<'a> Cursor<'a> {
 }
 
 pub fn append<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Append<'a>, BodyError> {
+    if bytes.len() > limits.body_bytes_max() {
+        return Err(BodyError::BodyBytes);
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| BodyError::Utf8)?;
     let mut cursor = Cursor { bytes, at: 0 };
     let (mut key, mut value) = (None, None);
