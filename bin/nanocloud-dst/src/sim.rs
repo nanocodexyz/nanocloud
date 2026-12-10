@@ -11,6 +11,7 @@ use crate::{
     http::{Conn, Method, Pool},
     replica,
     rt::{self, CLIENT, Node, PG},
+    shards::{Shards, span},
     world,
 };
 
@@ -19,6 +20,8 @@ const DATA_BOUND_MS: u64 = 35_000;
 const FIRST: Node = 2;
 const LANES: usize = 2;
 const RESTART_MS: u64 = 1_000;
+const SHARDS_MAX: u32 = 3;
+const SKEW_MS_MAX: u64 = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -32,15 +35,18 @@ pub struct Config {
     pub fault_ms: u64,
     pub faults: world::Faults,
     pub page: usize,
+    pub skews_ms: Vec<u64>,
 }
 
 impl Config {
     pub fn new(seed: u64) -> Self {
         let mut rng = rt::Rng::new(seed ^ 0x5EED_C0DE);
         let lease_ms = [2_000, 4_000][rng.below(2) as usize];
+        let servers = rng.range(2, 4) as usize;
+        let parts = rng.range(2, 6) as u32;
         Self {
-            servers: rng.range(2, 4) as usize,
-            parts: rng.range(2, 6) as u32,
+            servers,
+            parts,
             lease_ms,
             scopes: rng.range(3, 8) as usize,
             runs: rng.range(1, 2) as usize,
@@ -53,7 +59,28 @@ impl Config {
                 hand_errors: rng.below(50),
             },
             page: rng.range(2, 8) as usize,
+            skews_ms: (0..rng.range(1, u64::from(parts.min(SHARDS_MAX))))
+                .map(|shard| {
+                    if shard == 0 {
+                        0
+                    } else {
+                        rng.below(SKEW_MS_MAX)
+                    }
+                })
+                .collect(),
         }
+    }
+
+    fn shards(&self) -> usize {
+        self.skews_ms.len()
+    }
+
+    fn count(&self) -> NonZeroU32 {
+        NonZeroU32::new(self.parts).expect("parts are positive")
+    }
+
+    pub fn span(&self, shard: usize) -> std::ops::Range<u32> {
+        span(shard, self.shards(), self.count())
     }
 
     pub fn nodes(&self) -> std::ops::Range<Node> {
@@ -92,7 +119,7 @@ pub struct Op {
 
 struct Context {
     config: Config,
-    model: Arc<ModelParts>,
+    models: Vec<Arc<ModelParts>>,
     pool: Arc<Pool>,
     ops: RefCell<Vec<Op>>,
     stop: std::cell::Cell<bool>,
@@ -153,31 +180,52 @@ fn boot(node: Node) {
     }
     let context = context();
     let config = context.config.clone();
-    let model = Arc::clone(&context.model);
+    let models = context.models.clone();
     let incarnation = rt::start(node);
     rt::note(format!("n{node} boots incarnation {incarnation}"));
     rt::spawn_on(node, async move {
         let settings = settings(&config, node);
         let bound = settings.renew_deadline_ms * 3 / 2;
         let parts = settings.parts;
-        let log = Arc::new(
-            PartedLog::fenced(
-                Arc::new(SqlParts::new(node, bound, Arc::clone(&model))),
+        let sharded = |bound_ms: u64| {
+            Shards::new(
+                models
+                    .iter()
+                    .map(|model| Arc::new(SqlParts::new(node, bound_ms, Arc::clone(model))))
+                    .collect(),
                 parts,
-                &settings.advertise,
             )
-            .with_clock(Arc::new(rt::now_ms)),
+            .expect("the simulator gives each shard a partition")
+        };
+        let log = Arc::new(
+            PartedLog::fenced(Arc::new(sharded(bound)), parts, &settings.advertise)
+                .with_clock(Arc::new(rt::now_ms)),
         );
-        let last = Partition(parts.get() - 1);
-        if let Err(error) = log.store().fence(last).await {
-            rt::note(format!("n{node} start failed: {error}"));
-            rt::spawn_on(CLIENT, restart_later(node, RESTART_MS));
-            return rt::exit_current();
+        for shard in 0..log.store().len() {
+            let last = Partition(log.store().span(shard).end - 1);
+            if let Err(error) = log.store().fence(last).await {
+                rt::note(format!("n{node} start failed on shard {shard}: {error}"));
+                rt::spawn_on(CLIENT, restart_later(node, RESTART_MS));
+                return rt::exit_current();
+            }
         }
+        let pgs: Vec<Arc<PgSql>> = models
+            .iter()
+            .enumerate()
+            .map(|(shard, model)| {
+                Arc::new(PgSql::new(
+                    node,
+                    bound,
+                    Arc::clone(model),
+                    config.span(shard),
+                ))
+            })
+            .collect();
         let stores = replica::Stores {
-            members: Arc::new(PgSql::new(node, bound, Arc::clone(&model), parts.get())),
+            members: Arc::clone(&pgs[0]),
+            expiring: pgs[1..].iter().cloned().collect(),
             log,
-            data: Arc::new(SqlParts::new(node, DATA_BOUND_MS, model)),
+            data: Arc::new(sharded(DATA_BOUND_MS)),
         };
         let hands = hands::Hands::new(
             hands::Settings {
@@ -373,7 +421,7 @@ const KEEPALIVE_MS: u64 = 10_000;
 async fn session_dropped(node: Node, after_ms: u64) {
     let incarnation = rt::world(|world| world.nodes[node].incarnation);
     rt::sleep_ms(after_ms).await;
-    if rt::cut(node, PG) {
+    if rt::cut_for_ms(node, PG).is_some_and(|cut_ms| cut_ms >= after_ms) {
         world::drop_session(node, incarnation);
     }
 }
@@ -534,9 +582,16 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     for node in config.nodes() {
         rt::address(node, &address(node));
     }
-    let model = Arc::new(ModelParts::new().with_clock(Arc::new(rt::now_ms)));
-    let parts = NonZeroU32::new(config.parts).expect("parts are positive");
-    let migrated = Arc::clone(&model);
+    let models: Vec<Arc<ModelParts>> = config
+        .skews_ms
+        .iter()
+        .map(|skew_ms| {
+            let skew_ms = *skew_ms;
+            Arc::new(ModelParts::new().with_clock(Arc::new(move || rt::now_ms() + skew_ms)))
+        })
+        .collect();
+    let parts = config.count();
+    let migrated = models.clone();
     let limits = config.limits();
     let probe = replica::Settings {
         limits,
@@ -545,7 +600,7 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     let pool = Pool::new(64, probe.input_bytes(), probe.output_bytes());
     let context = Rc::new(Context {
         config: config.clone(),
-        model,
+        models,
         pool,
         ops: RefCell::new(Vec::new()),
         stop: std::cell::Cell::new(false),
@@ -556,8 +611,10 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     CONTEXT.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&context)));
     rt::note(format!("config {config:?}"));
     rt::spawn_on(CLIENT, async move {
-        if let Err(error) = migrated.migrate(parts).await {
-            panic!("migrate: {error}");
+        for model in &migrated {
+            if let Err(error) = model.migrate(parts).await {
+                panic!("migrate: {error}");
+            }
         }
         main_task().await;
     });
@@ -572,7 +629,7 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     }
     let ops = context.ops.borrow().clone();
     let mut notes = Vec::new();
-    failures.extend(check::audit(&config, &context.model, &ops, &mut notes));
+    failures.extend(check::audit(&config, &context.models, &ops, &mut notes));
     failures.extend(world::state(|state| std::mem::take(&mut state.violations)));
     let fingerprint = check::fingerprint(&ops, rt::now_us());
     let trace = rt::world(|world| std::mem::take(&mut world.trace));

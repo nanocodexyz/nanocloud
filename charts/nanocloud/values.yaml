@@ -60,6 +60,7 @@ hands:
 
 postgres:
   enabled: true
+  shards: 1
   image: postgres:19
   database: nanocloud
   user: nanocloud
@@ -74,3 +75,4 @@ postgres:
 externalDatabase:
   existingSecret: ""
   secretKey: DATABASE_URL
+  shardSecretKeys: []

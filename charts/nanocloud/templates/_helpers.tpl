@@ -19,6 +19,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if .Values.postgres.enabled -}}{{ include "nanocloud.name" . }}-db{{- else -}}{{ required "externalDatabase.existingSecret is required when postgres.enabled=false" .Values.externalDatabase.existingSecret }}{{- end -}}
 {{- end -}}
 {{- define "nanocloud.dbKey" -}}{{ if .Values.postgres.enabled }}DATABASE_URL{{ else }}{{ .Values.externalDatabase.secretKey }}{{ end }}{{- end -}}
+{{- define "nanocloud.shardKeys" -}}
+{{- if .Values.postgres.enabled -}}
+{{- range $shard := untilStep 1 (int .Values.postgres.shards) 1 }}SHARD{{ $shard }}_URL {{ end -}}
+{{- else -}}
+{{- range .Values.externalDatabase.shardSecretKeys }}{{ . }} {{ end -}}
+{{- end -}}
+{{- end -}}
+{{- define "nanocloud.dbEnv" -}}
+- name: DATABASE_URL
+  valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+{{- $secret := include "nanocloud.dbSecret" . }}
+{{- range $index, $key := splitList " " (trim (include "nanocloud.shardKeys" .)) }}
+{{- if $key }}
+- name: NANOCLOUD_SHARD{{ add1 $index }}
+  valueFrom: {secretKeyRef: {name: {{ $secret }}, key: {{ $key }}}}
+{{- end }}
+{{- end }}
+{{- end -}}
 {{- define "nanocloud.pgPassword" -}}
 {{- if .Values.postgres.password -}}
 {{- .Values.postgres.password -}}

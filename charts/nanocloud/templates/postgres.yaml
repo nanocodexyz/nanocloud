@@ -1,6 +1,10 @@
 {{- if .Values.postgres.enabled }}
 {{- $name := include "nanocloud.name" . }}
 {{- $password := include "nanocloud.pgPassword" . }}
+{{- $shards := int .Values.postgres.shards }}
+{{- if or (lt $shards 1) (gt $shards (int .Values.parts)) }}
+{{- fail "postgres.shards must be between 1 and parts" }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -10,18 +14,25 @@ type: Opaque
 stringData:
   POSTGRES_PASSWORD: {{ $password | quote }}
   DATABASE_URL: {{ printf "postgres://%s:%s@%s-postgres:5432/%s" .Values.postgres.user $password $name .Values.postgres.database | quote }}
+  {{- range $shard := untilStep 1 $shards 1 }}
+  SHARD{{ $shard }}_URL: {{ printf "postgres://%s:%s@%s-postgres-shard%d:5432/%s" $.Values.postgres.user $password $name $shard $.Values.postgres.database | quote }}
+  {{- end }}
+{{- range $shard := until $shards }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $name }}-postgres
-  labels: {{- include "nanocloud.labels" . | nindent 4 }}
+  name: {{ $name }}-postgres{{ if $shard }}-shard{{ $shard }}{{ end }}
+  labels: {{- include "nanocloud.labels" $ | nindent 4 }}
 spec:
-  selector: {{- include "nanocloud.pgSelector" . | nindent 4 }}
+  selector:
+    {{- include "nanocloud.pgSelector" $ | nindent 4 }}
+    statefulset.kubernetes.io/pod-name: {{ $name }}-postgres-{{ $shard }}
   ports:
     - name: postgres
       port: 5432
       targetPort: postgres
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -30,7 +41,7 @@ metadata:
   labels: {{- include "nanocloud.labels" . | nindent 4 }}
 spec:
   serviceName: {{ $name }}-postgres
-  replicas: 1
+  replicas: {{ $shards }}
   selector:
     matchLabels: {{- include "nanocloud.pgSelector" . | nindent 6 }}
   template:

@@ -62,9 +62,7 @@ spec:
           image: {{ include "nanocloud.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["migrate", "parts={{ .Values.parts }}"]
-          env:
-            - name: DATABASE_URL
-              valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+          env: {{- include "nanocloud.dbEnv" . | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -116,8 +114,7 @@ spec:
               value: "$(POD_IP):{{ .Values.api.listenPort }}"
             - name: NANOCLOUD_CHAOS
               value: {{ ternary "1" "0" .Values.api.chaos | quote }}
-            - name: DATABASE_URL
-              valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+            {{- include "nanocloud.dbEnv" . | nindent 12 }}
             - name: NANOCLOUD_MEMORY_LIMIT
               valueFrom: {resourceFieldRef: {containerName: api, resource: limits.memory, divisor: "1"}}
           ports:

@@ -128,7 +128,7 @@ pub struct World {
     addresses: BTreeMap<String, Node>,
     listeners: BTreeMap<String, Listening>,
     links: BTreeMap<u64, Link>,
-    cuts: BTreeSet<(Node, Node)>,
+    cuts: BTreeMap<(Node, Node), u64>,
     heal_waiters: Vec<Waker>,
     pub latency_us: (u64, u64),
     pub trace: Vec<String>,
@@ -148,7 +148,7 @@ impl Default for World {
             addresses: BTreeMap::new(),
             listeners: BTreeMap::new(),
             links: BTreeMap::new(),
-            cuts: BTreeSet::new(),
+            cuts: BTreeMap::new(),
             heal_waiters: Vec::new(),
             latency_us: (50, 2_000),
             trace: Vec::new(),
@@ -171,7 +171,7 @@ impl World {
     }
 
     fn cut(&self, a: Node, b: Node) -> bool {
-        self.cuts.contains(&(a.min(b), a.max(b)))
+        self.cuts.contains_key(&(a.min(b), a.max(b)))
     }
 
     fn alive(&self, node: Node, incarnation: u64) -> bool {
@@ -489,7 +489,8 @@ pub fn set_cut(a: Node, b: Node, cut: bool) {
     let wakers = world(|world| {
         let key = (a.min(b), a.max(b));
         if cut {
-            world.cuts.insert(key);
+            let now_us = world.now_us;
+            world.cuts.entry(key).or_insert(now_us);
             Vec::new()
         } else {
             world.cuts.remove(&key);
@@ -503,6 +504,15 @@ pub fn set_cut(a: Node, b: Node, cut: bool) {
 
 pub fn cut(a: Node, b: Node) -> bool {
     world(|world| world.cut(a, b))
+}
+
+pub fn cut_for_ms(a: Node, b: Node) -> Option<u64> {
+    world(|world| {
+        world
+            .cuts
+            .get(&(a.min(b), a.max(b)))
+            .map(|since_us| (world.now_us - since_us) / 1_000)
+    })
 }
 
 pub fn heal_all() {
@@ -874,6 +884,14 @@ impl TcpStream {
 
     pub const fn set_nodelay(&self, _nodelay: bool) -> io::Result<()> {
         Ok(())
+    }
+
+    pub async fn readable(&self) -> io::Result<()> {
+        std::future::poll_fn(|context| {
+            self.read_now(&mut [0; 0], Some(context.waker()))
+                .map(|_| Ok(()))
+        })
+        .await
     }
 
     pub fn try_read(&self, buffer: &mut [u8]) -> io::Result<usize> {

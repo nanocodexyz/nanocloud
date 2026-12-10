@@ -282,7 +282,7 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
         return Err("drive runs once per process".to_owned());
     }
     let admin = pg(admin, 1)?;
-    let lanes = lanes(options.number("threads", 2)?)?;
+    let lanes = lanes(options.number("threads", crate::cpus()?)?)?;
     let handles: Vec<nanocode_executor::Handle> =
         lanes.iter().map(|lane| lane.handle().clone()).collect();
     lanes[0].block_on(async move {

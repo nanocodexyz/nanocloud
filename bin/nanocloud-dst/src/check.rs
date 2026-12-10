@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nanocode_partitions::Partition;
 use serde_json::Value;
@@ -27,21 +30,23 @@ fn parsed(body: &str) -> Option<(String, String)> {
     ))
 }
 
-fn final_rows(config: &Config, model: &ModelParts) -> BTreeMap<String, BTreeMap<u64, Row>> {
+fn final_rows(config: &Config, models: &[Arc<ModelParts>]) -> BTreeMap<String, BTreeMap<u64, Row>> {
     let mut scopes: BTreeMap<String, BTreeMap<u64, Row>> = BTreeMap::new();
-    for part in 0..config.parts {
-        for (scope, seq, stored) in model.rows(Partition(part)) {
-            let (key, value) = parsed(&stored.body).unwrap_or_default();
-            scopes.entry(scope.to_string()).or_default().insert(
-                seq,
-                Row {
-                    body: stored.body,
-                    key,
-                    value,
-                    epoch: stored.epoch,
-                    fence: stored.fence,
-                },
-            );
+    for (shard, model) in models.iter().enumerate() {
+        for part in config.span(shard) {
+            for (scope, seq, stored) in model.rows(Partition(part)) {
+                let (key, value) = parsed(&stored.body).unwrap_or_default();
+                scopes.entry(scope.to_string()).or_default().insert(
+                    seq,
+                    Row {
+                        body: stored.body,
+                        key,
+                        value,
+                        epoch: stored.epoch,
+                        fence: stored.fence,
+                    },
+                );
+            }
         }
     }
     scopes
@@ -75,7 +80,7 @@ fn acked_seq(op: &Op) -> Option<u64> {
 
 pub fn audit(
     config: &Config,
-    model: &ModelParts,
+    models: &[Arc<ModelParts>],
     ops: &[Op],
     notes: &mut Vec<String>,
 ) -> Vec<String> {
@@ -85,7 +90,7 @@ pub fn audit(
             failures.push(text);
         }
     };
-    let scopes = final_rows(config, model);
+    let scopes = final_rows(config, models);
     let empty = BTreeMap::new();
     let rows_of = |scope: &str| scopes.get(scope).unwrap_or(&empty);
 

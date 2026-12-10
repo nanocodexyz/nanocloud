@@ -28,9 +28,12 @@ mod http;
 #[allow(dead_code)]
 #[path = "../../../crates/nanocloud/src/replica.rs"]
 mod replica;
+#[path = "../../../crates/nanocloud/src/shards.rs"]
+mod shards;
 
 pub use db::PgSql;
 pub use rt::{Elapsed, Handle, TcpListener, TcpStream, sleep, spawn, timeout};
+pub use turnlog::{Compaction, Extension, StoredCheckpoint};
 
 pub mod signal {
     pub mod unix {
@@ -39,7 +42,7 @@ pub mod signal {
 }
 
 pub mod parted {
-    pub use turnlog::parted::{Append, PartStore, PartedLog, Verdict};
+    pub use turnlog::parted::{Append, Entry, PartStore, PartedLog, Rows, Verdict, place};
 
     pub use crate::db::SqlParts;
 }

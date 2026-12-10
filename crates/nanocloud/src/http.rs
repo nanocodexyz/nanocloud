@@ -9,7 +9,7 @@ use std::{
 
 use nanocode_executor::TcpStream;
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
-use nanocode_sync::Slot;
+use nanocode_sync::{OnceCell, Slot};
 
 pub const HEAD_BYTES_MAX: usize = 8 * 1024;
 pub const RESPONSE_HEAD_BYTES_MAX: usize = 160;
@@ -58,16 +58,86 @@ struct Buffers {
     output: Box<[u8]>,
 }
 
-pub struct Pool {
-    slots: Box<[Slot<Buffers>]>,
-    cursor: AtomicUsize,
+type Segment<T> = OnceCell<Box<[Slot<T>]>>;
+
+pub struct Shelf<T> {
+    segments: Box<[Segment<T>]>,
+    capacity: usize,
+    high: AtomicUsize,
+    held: AtomicUsize,
+}
+
+const fn segment(index: usize) -> (usize, usize) {
+    let place = index + 1;
+    let segment = (usize::BITS - 1 - place.leading_zeros()) as usize;
+    (segment, place - (1 << segment))
+}
+
+impl<T> Shelf<T> {
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "a shelf holds at least one value");
+        let segments = segment(capacity - 1).0 + 1;
+        Self {
+            segments: (0..segments).map(|_| OnceCell::new()).collect(),
+            capacity,
+            high: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    fn slot(&self, index: usize) -> &Slot<T> {
+        let (at, offset) = segment(index);
+        let cell = &self.segments[at];
+        if let Some(slots) = cell.get() {
+            return &slots[offset];
+        }
+        drop(cell.set((0..1usize << at).map(|_| Slot::default()).collect()));
+        let Some(slots) = cell.get() else {
+            panic!("a shelf segment is set once filled");
+        };
+        &slots[offset]
+    }
+
+    pub fn take(&self) -> Option<T> {
+        if self.held.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let high = self.high.load(Ordering::Acquire);
+        let value = (0..high).find_map(|index| self.slot(index).take())?;
+        self.held.fetch_sub(1, Ordering::AcqRel);
+        Some(value)
+    }
+
+    pub fn put(&self, value: T) -> Result<(), T> {
+        let mut value = value;
+        for index in 0..self.capacity {
+            let slot = self.slot(index);
+            if !slot.is_empty() {
+                continue;
+            }
+            match slot.put(value) {
+                Some(displaced) => value = displaced,
+                None => {
+                    self.held.fetch_add(1, Ordering::AcqRel);
+                    self.high.fetch_max(index + 1, Ordering::AcqRel);
+                    return Ok(());
+                }
+            }
+        }
+        Err(value)
+    }
+}
+
+pub struct Store {
+    shelf: Shelf<Buffers>,
+    made: AtomicUsize,
     input_bytes: usize,
     output_bytes: usize,
 }
 
-impl Pool {
+impl Store {
     pub fn new(count: usize, input_bytes: usize, output_bytes: usize) -> Arc<Self> {
-        assert!(count > 0, "a pool holds at least one buffer pair");
+        assert!(count > 0, "a store lends at least one buffer pair");
         assert!(
             input_bytes > HEAD_BYTES_MAX,
             "an input fits a head and a body"
@@ -76,57 +146,92 @@ impl Pool {
             output_bytes > RESPONSE_HEAD_BYTES_MAX,
             "an output fits a head and a body"
         );
-        let slots = (0..count)
-            .map(|_| {
-                Slot::new(Some(Buffers {
-                    input: vec![0; input_bytes].into_boxed_slice(),
-                    output: vec![0; output_bytes].into_boxed_slice(),
-                }))
-            })
-            .collect();
         Arc::new(Self {
-            slots,
-            cursor: AtomicUsize::new(0),
+            shelf: Shelf::new(count),
+            made: AtomicUsize::new(0),
             input_bytes,
             output_bytes,
         })
     }
 
-    pub const fn bytes(&self) -> usize {
-        self.slots.len() * (self.input_bytes + self.output_bytes)
+    pub fn bytes(&self) -> usize {
+        self.made.load(Ordering::Relaxed) * (self.input_bytes + self.output_bytes)
     }
 
-    pub fn free(&self) -> usize {
-        self.slots.iter().filter(|slot| !slot.is_empty()).count()
-    }
-
-    fn take(&self) -> Option<Buffers> {
-        let count = self.slots.len();
-        let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-        (0..count).find_map(|offset| self.slots[(start + offset) % count].take())
+    fn lend(&self) -> Option<Buffers> {
+        if let Some(buffers) = self.shelf.take() {
+            return Some(buffers);
+        }
+        let capacity = self.shelf.capacity;
+        let made = self
+            .made
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |made| {
+                (made < capacity).then_some(made + 1)
+            });
+        match made {
+            Ok(_) => Some(Buffers {
+                input: vec![0; self.input_bytes].into_boxed_slice(),
+                output: vec![0; self.output_bytes].into_boxed_slice(),
+            }),
+            Err(_) => self.shelf.take(),
+        }
     }
 
     fn put(&self, buffers: Buffers) {
         assert_eq!(
             buffers.input.len(),
             self.input_bytes,
-            "a pooled input keeps its size"
+            "a lent input keeps its size"
         );
         assert_eq!(
             buffers.output.len(),
             self.output_bytes,
-            "a pooled output keeps its size"
+            "a lent output keeps its size"
         );
-        let mut buffers = buffers;
-        for slot in &self.slots {
-            if slot.is_empty() {
-                match slot.put(buffers) {
-                    Some(displaced) => buffers = displaced,
-                    None => return,
-                }
-            }
+        if self.shelf.put(buffers).is_err() {
+            panic!("a store takes back only the buffers it lent");
         }
-        panic!("a pool takes back only the buffers it lent");
+    }
+}
+
+pub struct Pool {
+    store: Arc<Store>,
+    max: usize,
+    live: AtomicUsize,
+}
+
+impl Pool {
+    pub fn new(count: usize, input_bytes: usize, output_bytes: usize) -> Arc<Self> {
+        Self::sharing(count, &Store::new(count, input_bytes, output_bytes))
+    }
+
+    pub fn sharing(max: usize, store: &Arc<Store>) -> Arc<Self> {
+        assert!(max > 0, "a pool admits at least one connection");
+        Arc::new(Self {
+            store: Arc::clone(store),
+            max,
+            live: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.store.bytes()
+    }
+
+    pub fn free(&self) -> usize {
+        self.max - self.live.load(Ordering::Relaxed).min(self.max)
+    }
+
+    fn enter(&self) -> bool {
+        self.live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < self.max).then_some(live + 1)
+            })
+            .is_ok()
+    }
+
+    fn leave(&self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -240,9 +345,8 @@ pub struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        let input = std::mem::take(&mut self.input);
-        let output = std::mem::take(&mut self.output.bytes);
-        self.pool.put(Buffers { input, output });
+        self.give_back();
+        self.pool.leave();
     }
 }
 
@@ -282,12 +386,14 @@ impl Frame {
 
 impl Conn {
     pub fn new(stream: TcpStream, pool: &Arc<Pool>) -> io::Result<Self> {
-        let buffers = pool.take().ok_or_else(|| exhausted("connection buffers"))?;
+        if !pool.enter() {
+            return Err(exhausted("connections"));
+        }
         let conn = Self {
             stream,
             pool: Arc::clone(pool),
-            input: buffers.input,
-            output: Out::new(buffers.output),
+            input: Box::default(),
+            output: Out::new(Box::default()),
             filled: 0,
             consumed: 0,
         };
@@ -297,9 +403,55 @@ impl Conn {
 
     pub async fn connect(address: &str, pool: &Arc<Pool>) -> io::Result<Self> {
         if pool.free() == 0 {
-            return Err(exhausted("connection buffers"));
+            return Err(exhausted("connections"));
         }
         Self::new(TcpStream::connect(address).await?, pool)
+    }
+
+    fn lend(&mut self) -> io::Result<()> {
+        if !self.input.is_empty() {
+            return Ok(());
+        }
+        let buffers = self
+            .pool
+            .store
+            .lend()
+            .ok_or_else(|| exhausted("connection buffers"))?;
+        self.input = buffers.input;
+        self.output = Out::new(buffers.output);
+        Ok(())
+    }
+
+    fn give_back(&mut self) {
+        if self.input.is_empty() {
+            return;
+        }
+        let input = std::mem::take(&mut self.input);
+        let output = std::mem::take(&mut self.output.bytes);
+        self.pool.store.put(Buffers { input, output });
+    }
+
+    pub fn release(&mut self) {
+        if self.filled == self.consumed {
+            self.filled = 0;
+            self.consumed = 0;
+            self.give_back();
+        }
+    }
+
+    async fn arrive(&mut self) -> io::Result<usize> {
+        loop {
+            self.stream.readable().await?;
+            self.lend()?;
+            match self.stream.try_read(&mut self.input) {
+                Ok(read) => {
+                    self.filled = read;
+                    return Ok(read);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.give_back(),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn reusable(&self) -> bool {
@@ -343,8 +495,22 @@ impl Conn {
         Ok(read)
     }
 
-    async fn message(&mut self) -> io::Result<Option<(Range<usize>, bool, bool, Range<usize>)>> {
+    async fn message(
+        &mut self,
+        waiting: bool,
+    ) -> io::Result<Option<(Range<usize>, bool, bool, Range<usize>)>> {
         self.compact();
+        if self.filled == 0 {
+            let read = if waiting {
+                self.give_back();
+                self.arrive().await?
+            } else {
+                self.fill().await?
+            };
+            if read == 0 {
+                return Ok(None);
+            }
+        }
         let end = loop {
             if let Some(end) = head_end(&self.input[..self.filled]) {
                 break end;
@@ -353,9 +519,6 @@ impl Conn {
                 return Err(invalid("head over HEAD_BYTES_MAX"));
             }
             if self.fill().await? == 0 {
-                if self.filled == 0 {
-                    return Ok(None);
-                }
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         };
@@ -398,7 +561,7 @@ impl Conn {
     }
 
     pub async fn frame(&mut self) -> io::Result<Option<Frame>> {
-        let Some((line, forwarded, close, body)) = self.message().await? else {
+        let Some((line, forwarded, close, body)) = self.message(true).await? else {
             return Ok(None);
         };
         let text =
@@ -461,6 +624,7 @@ impl Conn {
         forwarded: bool,
         body: &[u8],
     ) -> io::Result<Response<'_>> {
+        self.lend()?;
         self.output.clear();
         let mut length = [0; DIGITS_U64];
         let length = digits(body.len() as u64, &mut length);
@@ -483,7 +647,7 @@ impl Conn {
         }
         let range = RESPONSE_HEAD_BYTES_MAX..self.output.length;
         self.stream.write_all(&self.output.bytes[range]).await?;
-        let Some((line, _, _, body)) = self.message().await? else {
+        let Some((line, _, _, body)) = self.message(false).await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
         if self.filled != self.consumed {

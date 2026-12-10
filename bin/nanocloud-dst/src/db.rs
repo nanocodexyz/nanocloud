@@ -1,4 +1,6 @@
-use std::{future::Future, marker::PhantomData, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    future::Future, marker::PhantomData, num::NonZeroU32, ops::Range, sync::Arc, time::Duration,
+};
 
 use nanocode_durability_core::{Sql, SqlRow, SqlStatement, StoreError, StoreFuture};
 use nanocode_partitions::{Partition, Row};
@@ -67,11 +69,11 @@ pub struct PgSql {
     node: Node,
     bound_ms: u64,
     model: Arc<ModelParts>,
-    parts: u32,
+    parts: Range<u32>,
 }
 
 impl PgSql {
-    pub const fn new(node: Node, bound_ms: u64, model: Arc<ModelParts>, parts: u32) -> Self {
+    pub const fn new(node: Node, bound_ms: u64, model: Arc<ModelParts>, parts: Range<u32>) -> Self {
         Self {
             node,
             bound_ms,
@@ -82,7 +84,7 @@ impl PgSql {
 
     async fn expire(&self, gone: &[String]) -> Result<Vec<SqlRow>, StoreError> {
         let mut rows = Vec::new();
-        for part in (0..self.parts).map(Partition) {
+        for part in self.parts.clone().map(Partition) {
             let Some(Row::Held { holder, epoch, .. }) = self.model.fence_row(part) else {
                 continue;
             };
@@ -110,6 +112,7 @@ fn instanced(sql: &str, name: &str, generation: u64) -> String {
 enum Effect {
     Rows(Vec<SqlRow>),
     Reap(Vec<String>),
+    Expire(Vec<String>),
 }
 
 fn statement(node: Node, statement: &SqlStatement<'_>) -> Effect {
@@ -186,6 +189,8 @@ fn statement(node: Node, statement: &SqlStatement<'_>) -> Effect {
                     })
                     .collect(),
             )
+        } else if sql.starts_with("UPDATE nanocode_log_fence SET expires_ms = 0 WHERE holder") {
+            Effect::Expire(vec![statement.params[0].to_owned()])
         } else if sql.starts_with("DELETE FROM nanocloud_member") {
             state.members.remove(statement.params[0]);
             Effect::Rows(Vec::new())
@@ -206,7 +211,11 @@ impl Sql for PgSql {
             for each in statements {
                 match statement(self.node, each) {
                     Effect::Rows(rows) => answers.push(rows),
-                    Effect::Reap(gone) => answers.push(self.expire(&gone).await?),
+                    Effect::Reap(gone) => {
+                        self.expire(&gone).await?;
+                        answers.push(gone.into_iter().map(|node| vec![Some(node)]).collect());
+                    }
+                    Effect::Expire(gone) => answers.push(self.expire(&gone).await?),
                 }
             }
             Ok(answers)

@@ -13,17 +13,19 @@ use nanocode_executor::{Handle, TcpListener, sleep, spawn, timeout};
 use nanocode_partitions::{Member, Partition, Row, live, plan};
 use nanocode_scope::{Leases, PartedLeases};
 use nanocode_store_sql::PgSql;
-use nanocode_sync::{Atom, Map, Slot, future::join_all, mpsc, oneshot};
+use nanocode_sync::{Atom, Map, future::join_all, mpsc, oneshot};
 use nanocode_turnlog::parted::{Append, PartStore, PartedLog, SqlParts, Verdict};
 
 use crate::{
     body::{self, BodyError, Fold, FoldError, Limits},
     clock::Instant,
     hands::{CALL_SLACK_MS, HandError, Hands},
-    http::{Conn, Method, Out, Overflow, Pool, Request},
+    http::{Conn, Method, Out, Overflow, Pool, Request, Shelf, Store},
+    shards::Shards,
 };
 
-pub type Log = PartedLog<SqlParts<PgSql>>;
+pub type Parts = Shards<SqlParts<PgSql>>;
+pub type Log = PartedLog<Parts>;
 
 pub struct Settings {
     pub listen: String,
@@ -306,10 +308,7 @@ impl Counters {
             ("forwards_free", shared.outbound.free() as u64),
             ("hands_open", shared.hands.opened() as u64),
             ("hands_running", shared.hands.running() as u64),
-            (
-                "buffer_bytes",
-                (shared.inbound.bytes() + shared.outbound.bytes()) as u64,
-            ),
+            ("buffer_bytes", shared.buffers.bytes() as u64),
         ];
         for (name, value) in gauges {
             out.text("# TYPE nanocloud_")?;
@@ -325,37 +324,38 @@ impl Counters {
 }
 
 struct Peer {
-    idle: Box<[Slot<Conn>]>,
+    idle: Shelf<Conn>,
 }
 
 impl Peer {
     fn take(&self) -> Option<Conn> {
-        self.idle.iter().filter_map(Slot::take).find(Conn::reusable)
+        loop {
+            let conn = self.idle.take()?;
+            if conn.reusable() {
+                return Some(conn);
+            }
+        }
     }
 
     fn put(&self, conn: Conn) {
         let mut conn = conn;
-        for slot in &self.idle {
-            if slot.is_empty() {
-                match slot.put(conn) {
-                    Some(displaced) => conn = displaced,
-                    None => return,
-                }
-            }
-        }
+        conn.release();
+        drop(self.idle.put(conn));
     }
 }
 
 pub struct Shared {
     me: String,
     log: Arc<Log>,
-    leases: PartedLeases<SqlParts<PgSql>>,
+    leases: PartedLeases<Parts>,
     sql: Arc<PgSql>,
-    data: Arc<SqlParts<PgSql>>,
+    expiring: Box<[Arc<PgSql>]>,
+    data: Arc<Parts>,
     settings: Settings,
     owners: Box<[Atom<Option<Owner>>]>,
     holders: Box<[Atom<Option<Arc<str>>>]>,
     peers: Atom<BTreeMap<Arc<str>, Arc<Peer>>>,
+    buffers: Arc<Store>,
     inbound: Arc<Pool>,
     outbound: Arc<Pool>,
     commands: mpsc::Sender<Command>,
@@ -387,8 +387,9 @@ impl Shared {
 
 pub struct Stores {
     pub members: Arc<PgSql>,
+    pub expiring: Box<[Arc<PgSql>]>,
     pub log: Arc<Log>,
-    pub data: Arc<SqlParts<PgSql>>,
+    pub data: Arc<Parts>,
 }
 
 pub async fn serve(
@@ -409,31 +410,24 @@ pub async fn serve(
         settings.lease_ms,
     );
     let parts = settings.parts.get() as usize;
-    let inbound = Pool::new(
-        settings.connections_max,
+    let buffers = Store::new(
+        settings.connections_max + settings.forwards_max,
         settings.input_bytes(),
         settings.output_bytes(),
     );
-    let outbound = Pool::new(
-        settings.forwards_max,
-        settings.input_bytes(),
-        settings.output_bytes(),
-    );
-    eprintln!(
-        "nanocloud: buffers {} bytes for {} connections and {} forwards",
-        inbound.bytes() + outbound.bytes(),
-        settings.connections_max,
-        settings.forwards_max,
-    );
+    let inbound = Pool::sharing(settings.connections_max, &buffers);
+    let outbound = Pool::sharing(settings.forwards_max, &buffers);
     let shared = Arc::new(Shared {
         me: settings.advertise.clone(),
         log: stores.log,
         leases,
         sql: stores.members,
+        expiring: stores.expiring,
         data: stores.data,
         owners: (0..parts).map(|_| Atom::new(None)).collect(),
         holders: (0..parts).map(|_| Atom::new(None)).collect(),
         peers: Atom::default(),
+        buffers,
         inbound,
         outbound,
         commands,
@@ -910,9 +904,15 @@ async fn forward(
             Ok(status) if status != 409 && status != 503 => return status,
             Ok(status) => last = Ok(status),
             Err(Refusal::Forward) if request.method == Method::Post => {
+                wake(shared);
                 return Refusal::Uncertain.answer(out);
             }
-            Err(refusal) => last = Err(refusal),
+            Err(refusal) => {
+                if matches!(refusal, Refusal::Forward) {
+                    wake(shared);
+                }
+                last = Err(refusal);
+            }
         }
         shared.holders[part.0 as usize].set(None);
     }
@@ -934,9 +934,7 @@ fn peer(shared: &Shared, address: &Arc<str>) -> Option<Arc<Peer>> {
         return Some(peer);
     }
     let made = Arc::new(Peer {
-        idle: (0..shared.settings.forward_idle)
-            .map(|_| Slot::default())
-            .collect(),
+        idle: Shelf::new(shared.settings.forward_idle),
     });
     shared.peers.update(|peers| {
         if let Some(peer) = peers.get(address) {
@@ -951,11 +949,9 @@ fn peer(shared: &Shared, address: &Arc<str>) -> Option<Arc<Peer>> {
 }
 
 fn evict(shared: &Shared) -> bool {
-    shared.peers.read(|peers| {
-        peers
-            .values()
-            .any(|peer| peer.idle.iter().any(|slot| slot.take().is_some()))
-    })
+    shared
+        .peers
+        .read(|peers| peers.values().any(|peer| peer.idle.take().is_some()))
 }
 
 async fn connect(shared: &Shared, address: &str) -> std::io::Result<Conn> {
@@ -1023,7 +1019,8 @@ async fn send(
 const PRESENCE: &str =
     "SELECT set_config('application_name', 'nanocloud ' || md5($1::text), false)";
 const HEARTBEAT: &str = "INSERT INTO nanocloud_member (node, seen_ms, presence) VALUES ($1::text, CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT), current_setting('application_name') || '@' || CAST(pg_postmaster_start_time() AS TEXT)) ON CONFLICT (node) DO UPDATE SET seen_ms = EXCLUDED.seen_ms, presence = EXCLUDED.presence RETURNING CAST(xmax = 0 AS TEXT)";
-const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <> $1::text AND m.presence LIKE '%@' || CAST(pg_postmaster_start_time() AS TEXT) AND EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.pid = pg_backend_pid() AND s.application_name = current_setting('application_name')) AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = current_database() AND a.application_name || '@' || CAST(pg_postmaster_start_time() AS TEXT) = m.presence) RETURNING m.node) UPDATE nanocode_log_fence f SET expires_ms = 0 FROM gone WHERE f.holder = gone.node RETURNING CAST(f.part AS TEXT)";
+const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <> $1::text AND m.presence LIKE '%@' || CAST(pg_postmaster_start_time() AS TEXT) AND EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.pid = pg_backend_pid() AND s.application_name = current_setting('application_name')) AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = current_database() AND a.application_name || '@' || CAST(pg_postmaster_start_time() AS TEXT) = m.presence) RETURNING m.node), expired AS (UPDATE nanocode_log_fence f SET expires_ms = 0 FROM gone WHERE f.holder = gone.node RETURNING f.part) SELECT node FROM gone";
+const EXPIRE: &str = "UPDATE nanocode_log_fence SET expires_ms = 0 WHERE holder = $1::text RETURNING CAST(part AS TEXT)";
 const MEMBERS: &str = "SELECT node, CAST(seen_ms AS TEXT), CAST(CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_member";
 const LEAVE: &str = "DELETE FROM nanocloud_member WHERE node = $1::text";
 
@@ -1440,6 +1437,7 @@ fn number(cells: &[Option<String>], index: usize) -> Result<u64, StoreError> {
 struct Beat {
     now: u64,
     members: Vec<Member<String>>,
+    gone: Vec<String>,
     rejoined: bool,
 }
 
@@ -1472,6 +1470,14 @@ async fn heartbeat(shared: &Shared) -> Result<Beat, StoreError> {
         .and_then(|cells| cells.first())
         .and_then(Option::as_deref)
         == Some("true");
+    let gone = answer
+        .get(2)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|cells| cells.first().cloned().flatten())
+                .collect()
+        })
+        .unwrap_or_default();
     let rows = answer.get(3).cloned().unwrap_or_default();
     if rows.len() > shared.settings.members_max {
         return Err(StoreError::Backend(format!(
@@ -1498,16 +1504,44 @@ async fn heartbeat(shared: &Shared) -> Result<Beat, StoreError> {
     Ok(Beat {
         now,
         members,
+        gone,
         rejoined,
     })
+}
+
+async fn expire(shared: &Shared, gone: &[String]) {
+    if gone.is_empty() || shared.expiring.is_empty() {
+        return;
+    }
+    let statements: Vec<SqlStatement<'_>> = gone
+        .iter()
+        .map(|node| SqlStatement {
+            sql: EXPIRE,
+            params: vec![node.as_str()],
+        })
+        .collect();
+    let expired = join_all(
+        shared
+            .expiring
+            .iter()
+            .map(|sql| sql.transaction("nanocloud_expire", &statements)),
+    )
+    .await;
+    for answer in expired {
+        if let Err(error) = answer {
+            shared.counters.store(&error);
+        }
+    }
 }
 
 async fn balance(shared: &Arc<Shared>) -> Result<(), StoreError> {
     let Beat {
         now,
         members,
+        gone,
         rejoined,
     } = heartbeat(shared).await?;
+    expire(shared, &gone).await;
     shared.beat.set(Some(Instant::now()));
     if rejoined {
         for (part, _) in shared.holding() {

@@ -5,6 +5,7 @@ mod hand;
 mod hands;
 mod http;
 mod replica;
+mod shards;
 
 use std::{collections::BTreeMap, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
 
@@ -14,12 +15,16 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [parts=N role_timeouts=1] | serve [URL] [listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
     "ALTER TABLE nanocloud_member ADD COLUMN IF NOT EXISTS presence TEXT";
 const MEMBERS_CHECK: &str = "SELECT CAST(count(presence) AS TEXT) FROM nanocloud_member";
+const LAYOUT_CREATE: &str = "CREATE TABLE IF NOT EXISTS nanocloud_shard (one BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (one), shard INTEGER NOT NULL, shards INTEGER NOT NULL)";
+const LAYOUT_CLAIM: &str = "INSERT INTO nanocloud_shard (shard, shards) VALUES (CAST($1::text AS INTEGER), CAST($2::text AS INTEGER)) ON CONFLICT (one) DO NOTHING";
+const LAYOUT_CHECK: &str =
+    "SELECT CAST(shard AS TEXT) || '/' || CAST(shards AS TEXT) FROM nanocloud_shard";
 const GENERIC_PLANS: [(&str, &str); 1] = [("plan_cache_mode", "force_generic_plan")];
 const PARTS_DEFAULT: u64 = 32;
 const LEASE_MS_DEFAULT: u64 = 4_000;
@@ -28,7 +33,11 @@ const LISTEN_DEFAULT: &str = "0.0.0.0:8080";
 const ENV_PREFIX: &str = "NANOCLOUD_";
 const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
 const RUN_MS_DEFAULT: u64 = 30_000;
-const THREADS_DEFAULT: u64 = 2;
+const FILE_SHARES: u64 = 3;
+#[cfg(target_os = "macos")]
+const RLIMIT_NOFILE: i32 = 8;
+#[cfg(not(target_os = "macos"))]
+const RLIMIT_NOFILE: i32 = 7;
 const HAND_NICE_DEFAULT: u64 = 10;
 const SHELL_STEPS_PER_SECOND: u64 = 100_000_000;
 const FILE_LOOP_OPERATIONS_PER_SECOND: u64 = 1_045;
@@ -104,6 +113,31 @@ fn pg_limited(
     Ok(Arc::new(PgSql::reading(pool.clone(), pool)))
 }
 
+pub fn cpus() -> Result<u64, String> {
+    std::thread::available_parallelism()
+        .map(|cpus| cpus.get() as u64)
+        .map_err(|error| format!("the CPUs this process may use: {error}"))
+}
+
+fn files() -> Result<u64, String> {
+    unsafe extern "C" {
+        fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
+        fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
+    }
+    let mut limit = [0u64; 2];
+    if unsafe { getrlimit(RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return Err(format!(
+            "open file limit: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let raised = [limit[1], limit[1]];
+    if limit[0] < limit[1] && unsafe { setrlimit(RLIMIT_NOFILE, &raw const raised) } == 0 {
+        return Ok(limit[1]);
+    }
+    Ok(limit[0])
+}
+
 pub fn runtime(threads: u64) -> Result<nanocode_executor::Runtime, String> {
     let threads = usize::try_from(threads).map_err(|_| "threads does not fit".to_owned())?;
     nanocode_executor::Builder::new_multi_thread()
@@ -123,11 +157,71 @@ fn store(sql: &Arc<PgSql>) -> Arc<SqlParts<PgSql>> {
     Arc::new(SqlParts::new(Arc::clone(sql)).with_notify(false))
 }
 
+fn shard_urls(url: &str, options: &Options) -> Vec<String> {
+    let mut urls = vec![url.to_owned()];
+    while let Some(next) = options.text(&format!("shard{}", urls.len())) {
+        urls.push(next.to_owned());
+    }
+    urls
+}
+
+fn sharded(pools: &[Arc<PgSql>], parts: NonZeroU32) -> Result<Arc<replica::Parts>, String> {
+    Ok(Arc::new(shards::Shards::new(
+        pools.iter().map(store).collect(),
+        parts,
+    )?))
+}
+
+async fn layout(pools: &[Arc<PgSql>], claim: bool) -> Result<(), String> {
+    let shards = pools.len().to_string();
+    for (shard, pool) in pools.iter().enumerate() {
+        let index = shard.to_string();
+        let want = format!("{index}/{shards}");
+        let mut statements = Vec::with_capacity(3);
+        if claim {
+            statements.push(SqlStatement {
+                sql: LAYOUT_CREATE,
+                params: Vec::new(),
+            });
+            statements.push(SqlStatement {
+                sql: LAYOUT_CLAIM,
+                params: vec![index.as_str(), shards.as_str()],
+            });
+        }
+        statements.push(SqlStatement {
+            sql: LAYOUT_CHECK,
+            params: Vec::new(),
+        });
+        let answers = pool
+            .transaction("nanocloud_layout", &statements)
+            .await
+            .map_err(|error| format!("shard {shard} layout (run migrate): {error}"))?;
+        let have = answers
+            .last()
+            .and_then(|rows| rows.first())
+            .and_then(|cells| cells.first())
+            .and_then(Option::as_deref);
+        if have != Some(want.as_str()) {
+            return Err(format!(
+                "shard {shard} holds layout {} but this replica runs it as {want}: partitions map to shards by count, so the shard list must not change",
+                have.unwrap_or("none (run migrate)")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn migrate(url: &str, options: &Options) -> Result<(), String> {
     let parts = options.parts()?;
     let sql = pg(url, 1)?;
+    let pools = shard_urls(url, options)
+        .iter()
+        .map(|url| pg(url, 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    let log = sharded(&pools, parts)?;
     runtime(1)?.block_on(async {
-        PartedLog::new(store(&sql), parts)
+        layout(&pools, true).await?;
+        PartedLog::new(log, parts)
             .migrate()
             .await
             .map_err(|error| format!("migrate log: {error}"))?;
@@ -153,7 +247,7 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
         SqlStore::migrate(&*sql)
             .await
             .map_err(|error| format!("migrate workspaces: {error}"))?;
-        println!("migrated parts={parts}");
+        println!("migrated parts={parts} shards={}", pools.len());
         Ok(())
     })
 }
@@ -185,7 +279,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         scope_rows_max: options.number("scope_rows_max", 65_536)?,
         log_page_rows: size("log_page_rows", 64)?,
     };
-    let connections_max = size("connections_max", 256)?;
+    let connections_max = size("connections_max", files()? / FILE_SHARES)?;
     let forwards_max = size("forwards_max", connections_max as u64)?;
     let settings = replica::Settings {
         listen: listen.clone(),
@@ -219,34 +313,46 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         return Err("scope_rows_max and idle_ms must be positive".to_owned());
     }
     eprintln!(
-        "nanocloud buffers input_bytes={} output_bytes={} connections_max={} forwards_max={} buffer_bytes={}",
+        "nanocloud buffers input_bytes={} output_bytes={} connections_max={} forwards_max={} lent while a request is read, routed and answered",
         settings.input_bytes(),
         settings.output_bytes(),
         settings.connections_max,
         settings.forwards_max,
-        (settings.connections_max + settings.forwards_max)
-            * (settings.input_bytes() + settings.output_bytes()),
     );
-    let threads = options.number("threads", THREADS_DEFAULT)?;
-    let hands = hands_settings(options, &settings, threads, &size)?;
-    let data = pg_limited(url, size("pool", 8)?, PgLimits::default(), &GENERIC_PLANS)?;
+    let threads = options.number("threads", cpus()?)?;
+    let hands = hands_settings(options, &settings, &size)?;
+    let urls = shard_urls(url, options);
+    let data = urls
+        .iter()
+        .map(|url| pg_limited(url, size("pool", 8)?, PgLimits::default(), &GENERIC_PLANS))
+        .collect::<Result<Vec<_>, _>>()?;
     let hands_sql = match hands.mode {
         hands::Mode::Sandboxless(_) => Some(pg(url, size("hands_pool", 8)?)?),
         hands::Mode::Kata(_) => None,
     };
     let deadline = Duration::from_millis(settings.renew_deadline_ms.max(2));
-    let leases = pg_within(url, size("lease_pool", 2)?, deadline)?;
+    let leases = urls
+        .iter()
+        .map(|url| pg_within(url, size("lease_pool", 2)?, deadline))
+        .collect::<Result<Vec<_>, _>>()?;
     let members = pg_within(url, 1, deadline)?;
-    let log = Arc::new(PartedLog::fenced(store(&leases), parts, &advertise));
+    let log = Arc::new(PartedLog::fenced(
+        sharded(&leases, parts)?,
+        parts,
+        &advertise,
+    ));
+    let shards = log.store().len();
     let lanes = lanes(threads)?;
     let handles: Box<[nanocode_executor::Handle]> =
         lanes.iter().map(|lane| lane.handle().clone()).collect();
     lanes[0].block_on(async {
-        let last = Partition(parts.get() - 1);
-        log.store()
-            .fence(last)
-            .await
-            .map_err(|error| format!("schema behind (run migrate parts={parts}): {error}"))?;
+        layout(&leases, false).await?;
+        for shard in 0..shards {
+            let last = Partition(log.store().span(shard).end - 1);
+            log.store().fence(last).await.map_err(|error| {
+                format!("schema behind on shard {shard} (run migrate parts={parts}): {error}")
+            })?;
+        }
         members
             .transaction(
                 "nanocloud_check",
@@ -269,14 +375,15 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         };
         let hands = hands::Hands::new(hands, workspaces)?;
         eprintln!(
-            "nanocloud serving on {listen} as {advertise} parts={parts} hands={} hands_max={} hands_running={}",
+            "nanocloud serving on {listen} as {advertise} parts={parts} shards={shards} hands={} hands_max={} hands_running={}",
             hands.mode(),
             hands.settings().hands_max,
             hands.running_max()
         );
         let stores = replica::Stores {
-            data: store(&data),
+            data: sharded(&data, parts)?,
             members,
+            expiring: leases[1..].iter().cloned().collect(),
             log,
         };
         replica::serve(stores, settings, hands, handles).await
@@ -287,14 +394,10 @@ fn sandboxless(
     options: &Options,
     hands_max: usize,
     run_ms: u64,
-    threads: u64,
     size: &dyn Fn(&str, u64) -> Result<usize, String>,
 ) -> Result<hands::Sandboxless, String> {
-    let cpus = std::thread::available_parallelism()
-        .map_err(|error| format!("the CPUs this process may use: {error}"))?
-        .get();
-    let serving = usize::try_from(threads).map_err(|_| "threads does not fit".to_owned())?;
-    let running = size("hands_running", cpus.saturating_sub(serving).max(1) as u64)?;
+    let cpus = cpus()?;
+    let running = size("hands_running", cpus)?;
     let memory = options.text("hands_memory").ok_or(
         "hands=sandboxless needs hands_memory=BYTES, of which hands_memory_percent (default 100) is the memory all of a replica's hands may hold",
     )?;
@@ -376,7 +479,6 @@ fn sandboxless(
 fn hands_settings(
     options: &Options,
     settings: &replica::Settings,
-    threads: u64,
     size: &dyn Fn(&str, u64) -> Result<usize, String>,
 ) -> Result<hands::Settings, String> {
     let text = |key: &str, default: &str| options.text(key).unwrap_or(default).to_owned();
@@ -387,9 +489,7 @@ fn hands_settings(
         return Err("run_ms and hand_idle_ms must be positive".to_owned());
     }
     let mode = match options.text("hands").unwrap_or("sandboxless") {
-        "sandboxless" => {
-            hands::Mode::Sandboxless(sandboxless(options, hands_max, run_ms, threads, size)?)
-        }
+        "sandboxless" => hands::Mode::Sandboxless(sandboxless(options, hands_max, run_ms, size)?),
         "kata" => {
             let port =
                 u16::try_from(options.number("hand_port", u64::from(hands::HAND_PORT_DEFAULT))?)
