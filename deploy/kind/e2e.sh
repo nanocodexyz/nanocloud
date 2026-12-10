@@ -85,21 +85,30 @@ spec:
 EOF
 }
 
+finish() {
+  local name=$1 succeeded="" failed=""
+  for _ in $(seq 300); do
+    succeeded=$(kubectl -n "$ns" get job "drive-$name" -o jsonpath='{.status.succeeded}')
+    failed=$(kubectl -n "$ns" get job "drive-$name" -o jsonpath='{.status.failed}')
+    [ -n "$succeeded$failed" ] && break
+    sleep 1
+  done
+  kubectl -n "$ns" logs "job/drive-$name" > "/tmp/nanocloud-$mode-$name.log" || true
+  [ "$succeeded" = 1 ] || tail -20 "/tmp/nanocloud-$mode-$name.log"
+  grep '^{' "/tmp/nanocloud-$mode-$name.log" | tail -1 > "/tmp/nanocloud-$mode-$name.json"
+  echo "$name: $(jq -c '{acked, acked_missing, acked_duplicates, acked_mismatched, log_gaps, unreadable_scopes, ops_per_s, p99_ms, max_ms, errors}' "/tmp/nanocloud-$mode-$name.json")"
+  jq -e '.acked > 0 and .acked_missing == 0 and .acked_duplicates == 0 and .acked_mismatched == 0 and .log_gaps == 0 and .unreadable_scopes == 0' "/tmp/nanocloud-$mode-$name.json" >/dev/null
+  [ "$succeeded" = 1 ]
+}
+
 victim=$(ips | cut -d, -f3)
 drill kill ', "kill=http@8", "victim='"$victim"'"'
-kubectl -n "$ns" wait --for=condition=complete "job/drive-kill" --timeout 5m
-kubectl -n "$ns" logs "job/drive-kill" | tail -1 > "/tmp/nanocloud-$mode-kill.json"
+finish kill
 kubectl -n "$ns" rollout status deploy/nc-nanocloud --timeout 5m
 for _ in $(seq 60); do [ "$(ips | tr ',' '\n' | wc -l)" -ge 3 ] && break; sleep 1; done
 
 drill term ''
 sleep 10
 kubectl -n "$ns" delete pod "$(kubectl -n "$ns" get pods -l app.kubernetes.io/name=nanocloud-api -o jsonpath='{.items[1].metadata.name}')" --wait=false
-kubectl -n "$ns" wait --for=condition=complete "job/drive-term" --timeout 5m
-kubectl -n "$ns" logs "job/drive-term" | tail -1 > "/tmp/nanocloud-$mode-term.json"
-
-for drill in kill term; do
-  echo "$drill: $(jq -c '{acked, acked_missing, acked_duplicates, acked_mismatched, log_gaps, ops_per_s, p99_ms, max_ms, errors}' "/tmp/nanocloud-$mode-$drill.json")"
-  jq -e '.acked > 0 and .acked_missing == 0 and .acked_duplicates == 0 and .acked_mismatched == 0 and .log_gaps == 0' "/tmp/nanocloud-$mode-$drill.json" >/dev/null
-done
+finish term
 echo "nanocloud e2e $mode ok"

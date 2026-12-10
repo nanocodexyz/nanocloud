@@ -33,6 +33,17 @@ const RETRYABLE: [&str; 6] = [
 ];
 const KEYS: u64 = 8;
 const DRIVE_BUFFER_BYTES: usize = 1 << 20;
+const SEED_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+const LANE_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
+const ADVERSARIAL: [&str; 9] = [
+    "busy", "double", "array", "yes", "fill", "recurse", "files", "pipes", "forks",
+];
+const BOUNDED: [&str; 6] = ["busy", "yes", "fill", "recurse", "files", "pipes"];
+const FILL_SHIFT_MIN: u64 = 20;
+const FILL_SHIFTS: u64 = 7;
+const PIPE_STAGES_MIN: u64 = 2;
+const PIPE_STAGES: u64 = 63;
+const SIGNALS: [&str; 2] = ["KILL", "TERM"];
 
 static POOL: std::sync::OnceLock<Arc<Pool>> = std::sync::OnceLock::new();
 
@@ -71,6 +82,7 @@ const STABLE_POLLS: u32 = 5;
 enum Event {
     Kill {
         pid: String,
+        signal: &'static str,
         victim: String,
         at: Duration,
     },
@@ -94,6 +106,10 @@ struct Plan {
     pause: Duration,
     sample: Duration,
     ready: Duration,
+    adversarial: u64,
+    adversarial_seed: u64,
+    adversarial_bound: Duration,
+    adversarial_kinds: Vec<&'static str>,
     event: Option<Event>,
 }
 
@@ -114,6 +130,15 @@ struct Tally {
     errors: BTreeMap<String, u64>,
     retries: BTreeMap<String, u64>,
     acks: Vec<Ack>,
+    adversarial: Adversarial,
+}
+
+#[derive(Default)]
+struct Adversarial {
+    runs: u64,
+    latencies_us: Vec<u64>,
+    answers: BTreeMap<String, u64>,
+    scripts: BTreeMap<&'static str, BTreeMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -169,7 +194,20 @@ fn planned(options: &Options) -> Result<Plan, String> {
                 .text("victim")
                 .ok_or("kill needs victim=HOST:PORT")?
                 .to_owned();
-            Some(Event::Kill { pid, victim, at })
+            let signal = options.text("signal").unwrap_or(SIGNALS[0]);
+            let signal = SIGNALS
+                .into_iter()
+                .find(|known| *known == signal)
+                .ok_or_else(|| format!("signal={signal}: expected KILL or TERM"))?;
+            if pid == "http" && signal != SIGNALS[0] {
+                return Err("kill=http aborts the victim; signal=TERM needs kill=PID".to_owned());
+            }
+            Some(Event::Kill {
+                pid,
+                signal,
+                victim,
+                at,
+            })
         }
         (None, Some(handoff)) => {
             let (victim, at) = at(handoff)?;
@@ -201,6 +239,26 @@ fn planned(options: &Options) -> Result<Plan, String> {
         pause: millis("pause_ms", 5)?,
         sample: millis("sample_ms", 100)?,
         ready: Duration::from_secs(options.number("ready_s", 60)?),
+        adversarial: options.number("adversarial", 0)?,
+        adversarial_seed: options.number("adversarial_seed", 1)?,
+        adversarial_bound: millis("adversarial_ms", 60_000)?,
+        adversarial_kinds: match options.text("adversarial_kinds") {
+            None => BOUNDED.to_vec(),
+            Some(list) => list
+                .split(',')
+                .map(|kind| {
+                    ADVERSARIAL
+                        .into_iter()
+                        .find(|known| *known == kind)
+                        .ok_or_else(|| {
+                            format!(
+                                "adversarial_kinds: {kind} is not one of {}",
+                                ADVERSARIAL.join(",")
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        },
         event,
     })
 }
@@ -210,6 +268,7 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
     let conns = usize::try_from(plan.concurrency)
         .unwrap_or(usize::MAX)
         .saturating_mul(plan.replicas.len() + 1)
+        .saturating_add(usize::try_from(plan.adversarial).unwrap_or(usize::MAX))
         .saturating_add(4 * plan.replicas.len() + 8);
     if POOL
         .set(Pool::new(conns, DRIVE_BUFFER_BYTES, DRIVE_BUFFER_BYTES))
@@ -232,11 +291,29 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
         let workers: Vec<_> = (0..plan.concurrency)
             .map(|index| spawn(work(Arc::clone(&plan), index, started, until)))
             .collect();
+        let adversaries: Vec<_> = (0..plan.adversarial)
+            .map(|index| spawn(run_adversary(Arc::clone(&plan), index, until)))
+            .collect();
         let mut tally = Tally::default();
         for worker in workers {
             merge(&mut tally, worker.await.map_err(|error| format!("worker: {error}"))?);
         }
         let elapsed = started.elapsed();
+        let mut adversarial = Adversarial::default();
+        for adversary in adversaries {
+            let mixed = adversary.await.map_err(|error| format!("adversarial: {error}"))?;
+            adversarial.runs += mixed.runs;
+            adversarial.latencies_us.extend(mixed.latencies_us);
+            for (class, count) in mixed.answers {
+                *adversarial.answers.entry(class).or_default() += count;
+            }
+            for (script, answers) in mixed.scripts {
+                let total = adversarial.scripts.entry(script).or_default();
+                for (class, count) in answers {
+                    *total.entry(class).or_default() += count;
+                }
+            }
+        }
         stop.store(true, Ordering::Relaxed);
         let sampled = sampler.await.map_err(|error| format!("sampler: {error}"))?;
         let happened = event.await.map_err(|error| format!("event: {error}"))??;
@@ -246,9 +323,20 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
             .filter(|replica| !matches!(&plan.event, Some(Event::Kill { victim, .. }) if victim == *replica))
             .cloned()
             .collect();
+        tally.adversarial = adversarial;
         let verified = verify(&plan, &tally.acks, &alive).await;
         let stats = stats(&alive, plan.retry).await;
         println!("{}", report(&plan, &tally, elapsed, &sampled, happened.as_ref(), &verified, &stats));
+        let broken = verified.missing + verified.mismatched + verified.duplicates + verified.gaps + verified.unreadable;
+        if broken > 0 {
+            return Err(format!(
+                "acknowledged writes broken: missing={} mismatched={} duplicates={} gaps={} unreadable_scopes={}",
+                verified.missing, verified.mismatched, verified.duplicates, verified.gaps, verified.unreadable
+            ));
+        }
+        if plan.writes > 0 && verified.acked == 0 {
+            return Err("no write was acknowledged".to_owned());
+        }
         Ok(())
     })
 }
@@ -443,9 +531,9 @@ async fn happen(plan: Arc<Plan>, started: Instant) -> Result<Option<Happened>, S
             };
             ("kill", json!({"killed": killed}))
         }
-        Event::Kill { pid, .. } => {
+        Event::Kill { pid, signal, .. } => {
             let status = std::process::Command::new("kill")
-                .args(["-9", pid])
+                .args([format!("-{signal}").as_str(), pid])
                 .status()
                 .map_err(|error| format!("kill {pid}: {error}"))?;
             ("kill", json!({"killed": status.success()}))
@@ -476,7 +564,7 @@ fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn kind(response: &Response) -> String {
+fn kind_of(response: &Response) -> String {
     serde_json::from_slice::<Value>(&response.body)
         .ok()
         .and_then(|body| body["error"].as_str().map(str::to_owned))
@@ -531,7 +619,7 @@ async fn attempt(
     loop {
         let refused = match call(conn, plan, target, method, path, body).await {
             Ok(response) if response.status == 200 => return Ok(response),
-            Ok(response) => kind(&response),
+            Ok(response) => kind_of(&response),
             Err(kind) if kind == "connect" => kind,
             Err(kind) => return Err(kind),
         };
@@ -549,8 +637,102 @@ fn body(key: u64, id: u64) -> String {
     format!("{{\"k\":\"k{key}\",\"v\":\"{id}\"}}")
 }
 
+fn adversarial_script(kind: &str, rng: &mut Rng) -> String {
+    match kind {
+        "busy" => "while :; do :; done".to_owned(),
+        "double" => "x=a; while :; do x=$x$x; done".to_owned(),
+        "array" => "a=(); while :; do a+=($RANDOM$RANDOM$RANDOM$RANDOM); done".to_owned(),
+        "yes" => "yes".to_owned(),
+        "fill" => format!(
+            "yes | head -c {} > f; cat f f f f > g; wc -c g",
+            1_u64 << (FILL_SHIFT_MIN + rng.below(FILL_SHIFTS))
+        ),
+        "recurse" => "f(){ f; }; f".to_owned(),
+        "files" => "i=0; while :; do echo $i > f$i; i=$((i+1)); done".to_owned(),
+        "pipes" => {
+            let stages = PIPE_STAGES_MIN + rng.below(PIPE_STAGES);
+            let mut pipeline = ":".to_owned();
+            for _ in 1..stages {
+                pipeline.push_str(" | :");
+            }
+            format!("while :; do {pipeline}; done")
+        }
+        "forks" => "f(){ f | f; }; f".to_owned(),
+        other => unreachable!("{other} is not a adversarial script"),
+    }
+}
+
+async fn run_adversary(plan: Arc<Plan>, index: u64, until: Instant) -> Adversarial {
+    let mut rng = Rng(SEED_MIX
+        ^ plan
+            .adversarial_seed
+            .wrapping_add(index + 1)
+            .wrapping_mul(LANE_MIX));
+    let replicas = plan.replicas.len();
+    let mut target = usize::try_from(index).unwrap_or_default() % replicas;
+    let path = format!("/scope/adversarial-{index}/run");
+    let (mut conn, mut adversarial) = (None, Adversarial::default());
+    while Instant::now() < until {
+        let kind = plan.adversarial_kinds
+            [usize::try_from(rng.below(plan.adversarial_kinds.len() as u64)).unwrap_or_default()];
+        let script = adversarial_script(kind, &mut rng);
+        let body = format!(
+            "{{\"k\":\"h{index}-{}\",\"v\":\"{script}\"}}",
+            adversarial.runs
+        );
+        adversarial.runs += 1;
+        let begun = Instant::now();
+        if conn.is_none() {
+            match Conn::connect(&plan.replicas[target], pool()).await {
+                Ok(connected) => conn = Some(connected),
+                Err(_) => target = (target + 1) % replicas,
+            }
+        }
+        let class = match conn.as_mut() {
+            None => "connect".to_owned(),
+            Some(open) => match timeout(
+                plan.adversarial_bound
+                    .min(until.saturating_duration_since(begun)),
+                exchange(open, "POST", &path, body.as_bytes()),
+            )
+            .await
+            {
+                Ok(Ok(response)) if response.status == 200 => {
+                    serde_json::from_slice::<Value>(&response.body)
+                        .ok()
+                        .and_then(|answer| answer["exit"].as_i64())
+                        .map_or_else(|| "bad_answer".to_owned(), |exit| format!("exit_{exit}"))
+                }
+                Ok(Ok(response)) => format!("{}_{}", response.status, kind_of(&response)),
+                Ok(Err(_)) => {
+                    conn = None;
+                    target = (target + 1) % replicas;
+                    "io".to_owned()
+                }
+                Err(_) => {
+                    conn = None;
+                    "timeout".to_owned()
+                }
+            },
+        };
+        adversarial.latencies_us.push(micros(begun.elapsed()));
+        let refused = !class.starts_with("exit_");
+        *adversarial.answers.entry(class.clone()).or_default() += 1;
+        *adversarial
+            .scripts
+            .entry(kind)
+            .or_default()
+            .entry(class)
+            .or_default() += 1;
+        if refused {
+            sleep(plan.pause).await;
+        }
+    }
+    adversarial
+}
+
 async fn work(plan: Arc<Plan>, index: u64, started: Instant, until: Instant) -> Tally {
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (index + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let mut rng = Rng(SEED_MIX ^ (index + 1).wrapping_mul(LANE_MIX));
     let mut target = usize::try_from(index).unwrap_or_default() % plan.replicas.len();
     let (mut conn, mut tally, mut made) = (None, Tally::default(), 0);
     let mut conns: Vec<Option<Conn>> = plan.replicas.iter().map(|_| None).collect();
@@ -690,6 +872,10 @@ async fn check(plan: &Plan, alive: &[String], lane: usize, scopes: &[(u64, Vec<A
         pause: plan.pause,
         sample: plan.sample,
         ready: plan.ready,
+        adversarial: 0,
+        adversarial_seed: plan.adversarial_seed,
+        adversarial_bound: plan.adversarial_bound,
+        adversarial_kinds: Vec::new(),
         event: None,
     };
     let (mut conn, mut target, mut tally) = (None, lane % alive.len().max(1), Tally::default());
@@ -819,11 +1005,19 @@ fn report(
     verified: &Verified,
     stats: &Value,
 ) -> Value {
+    let adversarial = &tally.adversarial;
     let mut latencies = tally.latencies_us.clone();
     latencies.sort_unstable();
+    let mut mixed = adversarial.latencies_us.clone();
+    mixed.sort_unstable();
     let seconds = elapsed.as_secs_f64();
     let event = happened.map(|happened| {
-        let (moved_ms, unmoved_ms) = stalls(plan, &tally.acks, happened, micros(elapsed));
+        let (moved_ms, unmoved_ms) = stalls(
+            plan,
+            &tally.acks,
+            happened,
+            micros(elapsed.min(Duration::from_secs(plan.seconds))),
+        );
         json!({
             "kind": happened.kind,
             "at_s": happened.at_us as f64 / 1e6,
@@ -865,5 +1059,15 @@ fn report(
         "lock_waiting_queries": sampled.waiting,
         "replica_stats": stats,
         "event": event,
+        "adversarial": {
+            "tasks": plan.adversarial,
+            "seed": plan.adversarial_seed,
+            "kinds": plan.adversarial_kinds,
+            "runs": adversarial.runs,
+            "p50_ms": percentile(&mixed, 0.50),
+            "max_ms": percentile(&mixed, 1.0),
+            "answers": adversarial.answers,
+            "by_script": adversarial.scripts,
+        },
     })
 }
