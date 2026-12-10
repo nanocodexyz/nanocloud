@@ -19,8 +19,9 @@ use nanocode_kube::{
     object_resource_version,
 };
 use nanocode_shell::{
-    Commands, FileDownload, FileSystem, FileUpload, HostInfo, Identity, Kind, Links, Machine,
-    NoCommands, Remove, Reply, SHA256_BYTES, Stat, WholeFile, Write, Wrote,
+    Commands, DEFAULT_DEPTH, ENGINE_STACK, FileDownload, FileSystem, FileUpload, HostInfo,
+    Identity, Kind, Links, Machine, NoCommands, Remove, Reply, SHA256_BYTES, Stat, WholeFile,
+    Write, Wrote,
 };
 use nanocode_sync::{Atom, Inbox, Map, Slot, oneshot};
 use nanocode_workspace::{Config, Ended, Platform, Workspace};
@@ -481,7 +482,10 @@ impl Runner {
                 group: USER.as_bytes().to_vec(),
                 home: WORK.as_bytes().to_vec(),
             },
-            limits,
+            limits: nanocode_shell::Limits {
+                depth: stack_depth(limits.memory),
+                ..limits
+            },
             env: vec![
                 (b"HOME".to_vec(), WORK.as_bytes().to_vec()),
                 (b"PWD".to_vec(), WORK.as_bytes().to_vec()),
@@ -996,6 +1000,11 @@ fn manifest(kata: &Kata, settings: &Settings, scope: &str, name: &str, replicas:
             "volumeClaimTemplates": [{"metadata": {"name": "work"}, "spec": claim}],
         },
     })
+}
+
+fn stack_depth(memory: u64) -> u32 {
+    let level = (ENGINE_STACK / DEFAULT_DEPTH as usize) as u64;
+    u32::try_from(memory / level).map_or(DEFAULT_DEPTH, |depth| depth.min(DEFAULT_DEPTH))
 }
 
 fn started_address(pod: &Value, port: u16) -> Option<Arc<str>> {
