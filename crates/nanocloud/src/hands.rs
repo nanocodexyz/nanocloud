@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nanocode_digest::Sha256;
 use nanocode_executor::{sleep, spawn, spawn_blocking, timeout};
 use nanocode_kube::{Client, HttpTransport, Resource};
 use nanocode_shell::{Commands, FileSystem, HostInfo, Identity, Machine, NoCommands};
@@ -40,8 +41,8 @@ const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const WORKER_THREAD: &str = "workspace";
 const NICE_FAILED: c_int = -1;
 pub const NICE_MAX: i32 = 19;
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const HAND_NAME_PREFIX: &str = "nch-";
+const HAND_NAME_HASH_BYTES: usize = 16;
 const KUBE_LIMITS: nanocode_kube::Limits = nanocode_kube::Limits {
     response_bytes_max: 4 << 20,
     line_bytes_max: 1 << 20,
@@ -226,10 +227,13 @@ pub struct Ran {
 }
 
 pub fn hand_name(scope: &str) -> String {
-    let hash = scope.bytes().fold(FNV_OFFSET, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
-    });
-    format!("nch-{hash:016x}")
+    let digest = Sha256::digest(scope.as_bytes());
+    let mut name = String::with_capacity(HAND_NAME_PREFIX.len() + 2 * HAND_NAME_HASH_BYTES);
+    name.push_str(HAND_NAME_PREFIX);
+    for byte in &digest[..HAND_NAME_HASH_BYTES] {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
 }
 
 fn exit_of(ended: &Ended, timed_out: bool) -> i64 {
