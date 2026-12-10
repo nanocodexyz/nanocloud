@@ -159,6 +159,9 @@ pub fn append<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Append<'a>, BodyEr
     let (Some(key), Some(value)) = (key, value) else {
         return Err(BodyError::Members);
     };
+    if key.contains(&b'\\') {
+        return Err(BodyError::Escape);
+    }
     if key.len() > limits.key_bytes_max {
         return Err(BodyError::KeyBytes);
     }
