@@ -45,7 +45,7 @@ flowchart LR
 |---|---|---|
 | Runs in | the API replica, through nanocode's virtual shell (`nanocode-shell`, no processes), on `hands_running` runner threads shared by every open hand; an open hand holds only its table entry and cached files (about 9 KB idle, 1,000 open hands in 44 MB RSS) | one kata VM per scope: a StatefulSet `nch-<hash>` in `nanocloud-hands` running `nanocloud hand` |
 | Files | `nanocode-workspace-fs` stored in Postgres, keyed by scope, so they follow the scope across failover | a PVC mounted at `/work`, kept while the hand sleeps |
-| Start | instant | first run watches its pod (`hand_start_ms`, 180 s) and runs as soon as `nanocloud hand` answers `/healthz` inside it, without waiting for kubelet readiness; on kind with kata-qemu a sleeping hand wakes in about 2.6 s, almost all of it guest boot |
+| Start | instant | first run watches its pod (`hand_start_ms`, 180 s) and runs as soon as `nanocloud hand` answers `/healthz` inside it, without waiting for kubelet readiness; on kind a sleeping hand wakes in 0.9 s with `kata-clh` and the guest initrd stored uncompressed (`initrd=` instead of `image=` in the kata configuration), 2.6 s with kata-deploy's default qemu image, most of it guest boot |
 | Idle | dropped from the open table after `hand_idle_ms` | scaled to 0 replicas, PVC retained; the partition owner also scales down any running hand of its scopes it has not opened, such as one a crashed replica left |
 | Isolation | no network, no commands outside the virtual shell | kata VM, privileged inside the VM like Pyramid's hands, admission policy, network policies |
 
