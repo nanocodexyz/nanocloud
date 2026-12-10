@@ -9,7 +9,7 @@ use std::{
 };
 
 use nanocode_durability_core::{Sql, SqlStatement, StoreError};
-use nanocode_executor::{TcpListener, sleep, spawn, timeout};
+use nanocode_executor::{Handle, TcpListener, sleep, spawn, timeout};
 use nanocode_partitions::{Member, Partition, Row, live, plan};
 use nanocode_scope::{Leases, PartedLeases};
 use nanocode_store_sql::PgSql;
@@ -350,6 +350,7 @@ pub struct Shared {
     beat: Atom<Option<Instant>>,
     counters: Counters,
     hands: Hands,
+    lanes: Box<[Handle]>,
 }
 
 impl Shared {
@@ -377,7 +378,13 @@ pub struct Stores {
     pub data: Arc<SqlParts<PgSql>>,
 }
 
-pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(), String> {
+pub async fn serve(
+    stores: Stores,
+    settings: Settings,
+    hands: Hands,
+    lanes: Box<[Handle]>,
+) -> Result<(), String> {
+    assert!(!lanes.is_empty(), "a replica serves on at least one lane");
     let listener = TcpListener::bind(settings.listen.as_str())
         .await
         .map_err(|error| format!("bind {}: {error}", settings.listen))?;
@@ -421,18 +428,22 @@ pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(
         counters: Counters::default(),
         settings,
         hands,
+        lanes,
     });
     spawn(keep(Arc::clone(&shared), received));
     spawn(reap(Arc::clone(&shared)));
     spawn(renew(Arc::clone(&shared)));
     spawn(terminate(Arc::clone(&shared)));
+    let mut accepted: usize = 0;
     loop {
         let (stream, _) = listener
             .accept()
             .await
             .map_err(|error| format!("accept: {error}"))?;
+        let lane = &shared.lanes[accepted % shared.lanes.len()];
+        accepted = accepted.wrapping_add(1);
         let shared = Arc::clone(&shared);
-        spawn(async move {
+        lane.spawn(async move {
             if shared.inbound.free() == 0 {
                 Counters::bump(&shared.counters.connections_refused);
                 return Conn::refuse(stream).await;
@@ -976,7 +987,7 @@ fn start(shared: &Arc<Shared>, part: Partition, epoch: u64) -> Owner {
         folds: BTreeMap::new(),
         order: VecDeque::with_capacity(bound),
     };
-    spawn(owning.run(inbox));
+    shared.lanes[part.0 as usize % shared.lanes.len()].spawn(owning.run(inbox));
     Owner { epoch, work, view }
 }
 

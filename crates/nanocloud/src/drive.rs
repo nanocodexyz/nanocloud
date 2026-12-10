@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     Options,
     http::{Conn, Method, Pool},
-    pg, runtime,
+    lanes, pg,
 };
 
 const LOCKS: &str = "SELECT CAST((SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock') AS TEXT), CAST((SELECT count(*) FROM pg_locks WHERE NOT granted) AS TEXT)";
@@ -276,7 +276,10 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
         return Err("drive runs once per process".to_owned());
     }
     let admin = pg(admin, 1)?;
-    runtime(options.number("threads", 2)?)?.block_on(async move {
+    let lanes = lanes(options.number("threads", 2)?)?;
+    let handles: Vec<nanocode_executor::Handle> =
+        lanes.iter().map(|lane| lane.handle().clone()).collect();
+    lanes[0].block_on(async move {
         ready(&plan).await?;
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = spawn(sample(Arc::clone(&admin), Arc::clone(&stop), plan.sample));
@@ -288,7 +291,14 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
         let until = started + Duration::from_secs(plan.seconds);
         let event = spawn(happen(Arc::clone(&plan), started));
         let workers: Vec<_> = (0..plan.concurrency)
-            .map(|index| spawn(work(Arc::clone(&plan), index, started, until)))
+            .map(|index| {
+                handles[index as usize % handles.len()].spawn(work(
+                    Arc::clone(&plan),
+                    index,
+                    started,
+                    until,
+                ))
+            })
             .collect();
         let adversaries: Vec<_> = (0..plan.adversarial)
             .map(|index| spawn(run_adversary(Arc::clone(&plan), index, until)))

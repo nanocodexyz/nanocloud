@@ -19,6 +19,7 @@ const MEMBERS_CREATE: &str =
 const MEMBERS_PRESENCE: &str =
     "ALTER TABLE nanocloud_member ADD COLUMN IF NOT EXISTS presence TEXT";
 const MEMBERS_CHECK: &str = "SELECT CAST(count(presence) AS TEXT) FROM nanocloud_member";
+const GENERIC_PLANS: [(&str, &str); 1] = [("plan_cache_mode", "force_generic_plan")];
 const PARTS_DEFAULT: u64 = 32;
 const LEASE_MS_DEFAULT: u64 = 4_000;
 const PART_ROWS_MAX: u64 = 512;
@@ -66,7 +67,7 @@ impl Options {
 }
 
 pub fn pg(url: &str, connections: usize) -> Result<Arc<PgSql>, String> {
-    pg_limited(url, connections, PgLimits::default())
+    pg_limited(url, connections, PgLimits::default(), &[])
 }
 
 fn pg_within(url: &str, connections: usize, deadline: Duration) -> Result<Arc<PgSql>, String> {
@@ -81,11 +82,23 @@ fn pg_within(url: &str, connections: usize, deadline: Duration) -> Result<Arc<Pg
         write: bounds,
         ..PgLimits::default()
     };
-    pg_limited(url, connections, limits)
+    pg_limited(url, connections, limits, &GENERIC_PLANS)
 }
 
-fn pg_limited(url: &str, connections: usize, limits: PgLimits) -> Result<Arc<PgSql>, String> {
-    let options = PgOptions::parse(url).map_err(|error| format!("bad url: {error}"))?;
+fn pg_limited(
+    url: &str,
+    connections: usize,
+    limits: PgLimits,
+    settings: &[(&str, &str)],
+) -> Result<Arc<PgSql>, String> {
+    let mut options = PgOptions::parse(url).map_err(|error| format!("bad url: {error}"))?;
+    for (name, value) in settings {
+        if !options.settings.iter().any(|(set, _)| set == name) {
+            options
+                .settings
+                .push(((*name).to_owned(), (*value).to_owned()));
+        }
+    }
     let pool = PgPool::limited(options, connections, limits);
     Ok(Arc::new(PgSql::reading(pool.clone(), pool)))
 }
@@ -96,6 +109,13 @@ pub fn runtime(threads: u64) -> Result<nanocode_executor::Runtime, String> {
         .worker_threads(threads)
         .build()
         .map_err(|error| format!("runtime: {error}"))
+}
+
+pub fn lanes(threads: u64) -> Result<Vec<nanocode_executor::Runtime>, String> {
+    if threads == 0 {
+        return Err("threads must be at least 1".to_owned());
+    }
+    (0..threads).map(|_| runtime(1)).collect()
 }
 
 fn store(sql: &Arc<PgSql>) -> Arc<SqlParts<PgSql>> {
@@ -206,7 +226,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     );
     let threads = options.number("threads", THREADS_DEFAULT)?;
     let hands = hands_settings(options, &settings, threads, &size)?;
-    let data = pg(url, size("pool", 8)?)?;
+    let data = pg_limited(url, size("pool", 8)?, PgLimits::default(), &GENERIC_PLANS)?;
     let hands_sql = match hands.mode {
         hands::Mode::Sandboxless(_) => Some(pg(url, size("hands_pool", 8)?)?),
         hands::Mode::Kata(_) => None,
@@ -215,7 +235,10 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     let leases = pg_within(url, size("lease_pool", 2)?, deadline)?;
     let members = pg_within(url, 1, deadline)?;
     let log = Arc::new(PartedLog::fenced(store(&leases), parts, &advertise));
-    runtime(threads)?.block_on(async {
+    let lanes = lanes(threads)?;
+    let handles: Box<[nanocode_executor::Handle]> =
+        lanes.iter().map(|lane| lane.handle().clone()).collect();
+    lanes[0].block_on(async {
         let last = Partition(parts.get() - 1);
         log.store()
             .fence(last)
@@ -253,7 +276,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             members,
             log,
         };
-        replica::serve(stores, settings, hands).await
+        replica::serve(stores, settings, hands, handles).await
     })
 }
 
