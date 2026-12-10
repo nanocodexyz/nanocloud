@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.97-slim-trixie AS build
+FROM rust:1.100-slim-trixie AS build
 ENV SHIPPY_REMOTE_BUILD=0
 WORKDIR /src
 COPY . .
