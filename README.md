@@ -38,7 +38,7 @@ flowchart LR
 
 ## Hands
 
-`POST /scope/{s}/run` runs a shell script in that scope's hand, on the partition owner, and records `id exit output` under the reserved key `~run` in the scope's log. Retrying the latest run id answers from the log (`"replayed":true`) instead of running again. Runs are at least once across a crash between running and committing. Output is stdout and stderr, cut to `value_bytes_max` minus the record syntax.
+`POST /scope/{s}/run` runs a shell script in that scope's hand, on the partition owner, and records `id exit output` under the reserved key `~run` in the scope's log. Retrying the latest run id answers from the log (`"replayed":true`) instead of running again. Runs are at least once across a crash between running and committing, and a run whose record does not commit answers 500 `uncertain` instead of running elsewhere. Output is stdout and stderr, cut to `value_bytes_max` minus the record syntax.
 
 | | `hands=sandboxless` (default) | `hands=kata` |
 |---|---|---|

@@ -764,7 +764,6 @@ async fn run(
         .await
         .inspect_err(|_| Counters::bump(&shared.counters.hand_errors))
         .map_err(Refusal::Hand)?;
-    drop(claim);
     let mut value = String::with_capacity(id.len() + exit_digits(ran.exit) + ran.output.len() + 2);
     value.push_str(id);
     value.push(' ');
@@ -781,7 +780,10 @@ async fn run(
     row.push_str("\",\"v\":\"");
     row.push_str(&value);
     row.push_str("\"}");
-    let seq = appended(owner, scope, row).await?;
+    let seq = appended(owner, scope, row)
+        .await
+        .map_err(|_| Refusal::Uncertain)?;
+    drop(claim);
     let record = body::RunRecord {
         id,
         exit: ran.exit,
