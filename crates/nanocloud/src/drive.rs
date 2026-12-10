@@ -99,6 +99,7 @@ struct Plan {
     parts: NonZeroU32,
     concurrency: u64,
     scopes: u64,
+    scope_first: u64,
     seconds: u64,
     writes: u64,
     retry: Duration,
@@ -232,6 +233,7 @@ fn planned(options: &Options) -> Result<Plan, String> {
         parts,
         concurrency: options.number("concurrency", 20)?.max(1),
         scopes: options.number("scopes", 10_000)?.max(1),
+        scope_first: options.number("scope_first", 0)?,
         seconds: options.number("seconds", 30)?,
         writes: options.number("writes", 50)?,
         retry: millis("retry_ms", 10_000)?,
@@ -755,7 +757,7 @@ async fn work(plan: Arc<Plan>, index: u64, started: Instant, until: Instant) -> 
     let (mut conn, mut tally, mut made) = (None, Tally::default(), 0);
     let mut conns: Vec<Option<Conn>> = plan.replicas.iter().map(|_| None).collect();
     while Instant::now() < until {
-        let scope = rng.below(plan.scopes);
+        let scope = plan.scope_first + rng.below(plan.scopes);
         if plan.route {
             let part = place(&format!("s{scope}"), plan.parts).0 as usize;
             let owner = plan.owners[part].load(Ordering::Relaxed);
@@ -884,6 +886,7 @@ async fn check(plan: &Plan, alive: &[String], lane: usize, scopes: &[(u64, Vec<A
         parts: plan.parts,
         concurrency: 1,
         scopes: 0,
+        scope_first: 0,
         seconds: 0,
         writes: 0,
         retry: plan.retry,
@@ -1051,6 +1054,7 @@ fn report(
         "concurrency": plan.concurrency,
         "parts": plan.parts.get(),
         "scopes": plan.scopes,
+        "scope_first": plan.scope_first,
         "writes_pct": plan.writes,
         "seconds": seconds,
         "appends": tally.appends,
