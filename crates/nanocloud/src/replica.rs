@@ -177,6 +177,18 @@ struct Owner {
     epoch: u64,
     work: mpsc::Sender<Work>,
     view: View,
+    renewed: Arc<Atom<Instant>>,
+}
+
+impl Owner {
+    fn fresh(&self, lease_ms: u64) -> Result<(), Refusal> {
+        let held = self.renewed.read(Instant::elapsed);
+        if held < Duration::from_millis(lease_ms) {
+            Ok(())
+        } else {
+            Err(Refusal::Lost)
+        }
+    }
 }
 
 enum Command {
@@ -675,6 +687,7 @@ async fn local(
     match ask {
         Ask::Read => {
             let fold = folded_view(owner, scope).await?;
+            owner.fresh(shared.settings.lease_ms)?;
             written(fold.encode(out))
         }
         Ask::Run => run(shared, owner, request, scope, out).await,
@@ -689,6 +702,7 @@ async fn local(
                 },
             )?;
             let rows = answer.await.map_err(|_| Refusal::Lost)??;
+            owner.fresh(shared.settings.lease_ms)?;
             let limits = &shared.settings.limits;
             for (_, row) in &rows {
                 body::append(row.as_bytes(), limits).map_err(Refusal::Body)?;
@@ -759,6 +773,7 @@ async fn run(
     let script = body::unescape(parsed.value).map_err(Refusal::Body)?;
     let written = |result: Result<(), Overflow>| result.map_err(|Overflow| Refusal::ResponseBytes);
     let fold = folded_view(owner, scope).await?;
+    owner.fresh(shared.settings.lease_ms)?;
     if let Some(record) = fold
         .values
         .get(body::RUN_KEY)
@@ -934,6 +949,23 @@ fn peer(shared: &Shared, address: &Arc<str>) -> Option<Arc<Peer>> {
     })
 }
 
+fn evict(shared: &Shared) -> bool {
+    shared.peers.read(|peers| {
+        peers
+            .values()
+            .any(|peer| peer.idle.iter().any(|slot| slot.take().is_some()))
+    })
+}
+
+async fn connect(shared: &Shared, address: &str) -> std::io::Result<Conn> {
+    match Conn::connect(address, &shared.outbound).await {
+        Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory && evict(shared) => {
+            Conn::connect(address, &shared.outbound).await
+        }
+        connected => connected,
+    }
+}
+
 async fn send(
     shared: &Shared,
     address: &Arc<str>,
@@ -946,7 +978,7 @@ async fn send(
     };
     let mut conn = match peer.take() {
         Some(conn) => conn,
-        None => match Conn::connect(address, &shared.outbound).await {
+        None => match connect(shared, address).await {
             Ok(conn) => conn,
             Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
                 Counters::bump(&shared.counters.forwards_refused);
@@ -989,12 +1021,12 @@ async fn send(
 
 const PRESENCE: &str =
     "SELECT set_config('application_name', 'nanocloud ' || md5($1::text), false)";
-const HEARTBEAT: &str = "INSERT INTO nanocloud_member (node, seen_ms, presence) VALUES ($1::text, CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT), current_setting('application_name')) ON CONFLICT (node) DO UPDATE SET seen_ms = EXCLUDED.seen_ms, presence = EXCLUDED.presence RETURNING CAST(xmax = 0 AS TEXT)";
-const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <> $1::text AND m.presence IS NOT NULL AND EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.pid = pg_backend_pid() AND s.application_name = current_setting('application_name')) AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = current_database() AND a.application_name = m.presence) RETURNING m.node) UPDATE nanocode_log_fence f SET expires_ms = 0 FROM gone WHERE f.holder = gone.node RETURNING CAST(f.part AS TEXT)";
+const HEARTBEAT: &str = "INSERT INTO nanocloud_member (node, seen_ms, presence) VALUES ($1::text, CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT), current_setting('application_name') || '@' || CAST(pg_postmaster_start_time() AS TEXT)) ON CONFLICT (node) DO UPDATE SET seen_ms = EXCLUDED.seen_ms, presence = EXCLUDED.presence RETURNING CAST(xmax = 0 AS TEXT)";
+const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <> $1::text AND m.presence LIKE '%@' || CAST(pg_postmaster_start_time() AS TEXT) AND EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.pid = pg_backend_pid() AND s.application_name = current_setting('application_name')) AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = current_database() AND a.application_name || '@' || CAST(pg_postmaster_start_time() AS TEXT) = m.presence) RETURNING m.node) UPDATE nanocode_log_fence f SET expires_ms = 0 FROM gone WHERE f.holder = gone.node RETURNING CAST(f.part AS TEXT)";
 const MEMBERS: &str = "SELECT node, CAST(seen_ms AS TEXT), CAST(CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_member";
 const LEAVE: &str = "DELETE FROM nanocloud_member WHERE node = $1::text";
 
-fn start(shared: &Arc<Shared>, part: Partition, epoch: u64) -> Owner {
+fn start(shared: &Arc<Shared>, part: Partition, epoch: u64, since: Instant) -> Owner {
     let (work, inbox) = mpsc::channel(shared.settings.queue);
     let view: View = Arc::default();
     let bound = shared.settings.folds_max + shared.settings.batch;
@@ -1007,7 +1039,12 @@ fn start(shared: &Arc<Shared>, part: Partition, epoch: u64) -> Owner {
         order: VecDeque::with_capacity(bound),
     };
     shared.lanes[part.0 as usize % shared.lanes.len()].spawn(owning.run(inbox));
-    Owner { epoch, work, view }
+    Owner {
+        epoch,
+        work,
+        view,
+        renewed: Arc::new(Atom::new(since)),
+    }
 }
 
 struct Owning {
@@ -1478,6 +1515,17 @@ async fn balance(shared: &Arc<Shared>) -> Result<(), StoreError> {
             shared.owners[part as usize].set(None);
         }
     }
+    for (part, epoch) in shared.holding() {
+        if shared.log.held(Partition(part)) != Some(epoch) {
+            Counters::bump(&shared.counters.lost);
+            shared.owners[part as usize].set(None);
+        }
+    }
+    let stray: Vec<Partition> = (0..shared.settings.parts.get())
+        .map(Partition)
+        .filter(|part| shared.owner(*part).is_none() && shared.log.held(*part).is_some())
+        .collect();
+    join_all(stray.iter().map(|part| release(shared, *part))).await;
     let live = live(&members, now, shared.settings.member_ms);
     shared.peers.update(|peers| {
         peers.retain(|address, _| live.iter().any(|node| node.as_str() == &**address))
@@ -1515,10 +1563,11 @@ async fn claim(shared: &Arc<Shared>, part: Partition, now: u64) {
     if !row.claimable(&shared.me, now, shared.settings.grace_ms) {
         return;
     }
+    let since = Instant::now();
     match Leases::claim(&shared.leases, part).await {
         Ok(epoch) => {
             Counters::bump(&shared.counters.claims);
-            let owner = start(shared, part, epoch);
+            let owner = start(shared, part, epoch, since);
             let previous =
                 shared.owners[part.0 as usize].update(|slot| slot.replace(owner.clone()));
             assert!(
@@ -1539,11 +1588,24 @@ async fn renew(shared: Arc<Shared>) {
     loop {
         let round = Instant::now();
         loop {
+            let sent = Instant::now();
+            let asked: Vec<(Partition, u64)> = (0..shared.settings.parts.get())
+                .map(Partition)
+                .filter_map(|part| shared.log.held(part).map(|epoch| (part, epoch)))
+                .collect();
             match timeout(bound, Leases::renew(&shared.leases)).await {
                 Ok(Ok(lost)) => {
-                    for part in lost {
+                    for part in &lost {
                         Counters::bump(&shared.counters.renew_failures);
                         shared.owners[part.0 as usize].set(None);
+                    }
+                    for (part, epoch) in asked {
+                        if !lost.contains(&part)
+                            && let Some(owner) = shared.owner(part)
+                            && owner.epoch == epoch
+                        {
+                            owner.renewed.set(sent);
+                        }
                     }
                     break;
                 }
