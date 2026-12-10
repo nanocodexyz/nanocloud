@@ -107,11 +107,13 @@ jobs:
           deploy/kind/e2e.sh ${{ matrix.mode }}
       - name: Cluster state
         if: failure()
-        run: deploy/ci/dump.sh "${{ runner.temp }}/e2e"
+        run: KUBECONFIG=$(echo "${{ runner.temp }}"/e2e/*.kubeconfig) deploy/ci/dump.sh "${{ runner.temp }}/e2e"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: e2e-${{ matrix.mode }}
-          path: ${{ runner.temp }}/e2e
+          path: |
+            ${{ runner.temp }}/e2e
+            !${{ runner.temp }}/e2e/*.kubeconfig
           if-no-files-found: ignore
           retention-days: 7

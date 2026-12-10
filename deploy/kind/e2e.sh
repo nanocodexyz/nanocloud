@@ -11,8 +11,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 if [ -z "${NO_KIND:-}" ]; then
-  kind get clusters | grep -qx "$cluster" || kind create cluster --name "$cluster" --wait 120s
-  kubectl config use-context "kind-$cluster" >/dev/null
+  kind get clusters | grep -qx "$cluster" || kind create cluster --name "$cluster" --kubeconfig "$out.kubeconfig" --wait 120s
+  kind get kubeconfig --name "$cluster" > "$out.kubeconfig"
+  export KUBECONFIG="$out.kubeconfig"
 fi
 if [ -z "${SKIP_BUILD:-}" ]; then
   read -ra build_flags <<< "${DOCKER_BUILD_FLAGS:-}"
