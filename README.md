@@ -33,7 +33,8 @@ flowchart LR
 | GET | `/scope/{s}/log?after=N` | | log rows |
 | POST | `/scope/{s}/run` | `{"k":"<run id>","v":"<script>"}` | `{"run":..,"exit":..,"output":..,"seq":N,"replayed":bool}` |
 | GET | `/healthz`, `/readyz`, `/metrics` | | liveness, readiness, Prometheus |
-| GET/POST | `/admin/held`, `/admin/stats`, `/admin/drain` | | partitions held, counters, graceful drain |
+| GET | `/admin/held`, `/admin/stats` | | partitions held, counters |
+| POST | `/admin/drain`, `/admin/abort` | | graceful drain, abort; only with `chaos=1` |
 
 ## Hands
 

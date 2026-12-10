@@ -482,7 +482,7 @@ async fn route(shared: &Arc<Shared>, request: &Request<'_>, out: &mut Out) -> u1
         (Method::Get, "metrics") => written(shared.counters.prometheus(shared, out), out),
         (Method::Get, "admin/held") => written(held(shared, out), out),
         (Method::Get, "admin/stats") => written(shared.counters.json(out), out),
-        (Method::Post, "admin/drain") => drain_route(shared, out).await,
+        (Method::Post, "admin/drain") if shared.settings.chaos => drain_route(shared, out).await,
         (Method::Post, "admin/abort") if shared.settings.chaos => {
             eprintln!("nanocloud: aborting on /admin/abort");
             std::process::abort()
