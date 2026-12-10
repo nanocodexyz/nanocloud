@@ -11,6 +11,7 @@ use turnlog::{
 
 use crate::{
     rt::{self, Node, PG},
+    sessions,
     world::{self, Committed, Member, Session},
 };
 
@@ -98,6 +99,85 @@ impl PgSql {
             }
         }
         Ok(rows)
+    }
+}
+
+impl PgSql {
+    fn session(&self, statement: &SqlStatement<'_>) -> Option<Vec<SqlRow>> {
+        let (sql, params, node) = (statement.sql, &statement.params, self.node);
+        if sql == sessions::WANTED {
+            let parts: Vec<&str> = params[0].split(',').collect();
+            let limit: usize = params[1].parse().expect("a numeric limit");
+            return Some(world::state(|state| {
+                let mut wanted: Vec<(u64, &String, u32)> = state
+                    .driven
+                    .iter()
+                    .filter(|(_, driven)| parts.contains(&driven.part.to_string().as_str()))
+                    .map(|(id, driven)| (driven.since_ms, id, driven.part))
+                    .collect();
+                wanted.sort();
+                wanted
+                    .into_iter()
+                    .take(limit)
+                    .map(|(_, id, part)| {
+                        vec![Some(id.clone()), Some(id.clone()), Some(part.to_string())]
+                    })
+                    .collect()
+            }));
+        }
+        if sql == sessions::CLAIM {
+            let (id, me) = (params[0], params[1]);
+            let part: u32 = params[2].parse().expect("a numeric part");
+            let lease: u64 = params[3].parse().expect("a numeric lease");
+            let held = matches!(
+                self.model.fence_row(Partition(part)),
+                Some(Row::Held { holder, epoch, .. }) if holder == me && epoch == lease
+            );
+            if sql.contains("nanocode_log_fence") && !held {
+                return Some(Vec::new());
+            }
+            let epoch = world::state(|state| {
+                let driven = state.driven.get_mut(id).expect("a modelled session");
+                driven.epoch += 1;
+                driven.holder = Some(node);
+                driven.epoch
+            });
+            rt::note(format!(
+                "n{node} claims session {id} epoch {epoch} under part {part} epoch {lease}"
+            ));
+            if !held {
+                world::violation(format!(
+                    "n{node} claimed session {id} at epoch {epoch} under part {part} epoch {lease}, which it does not hold"
+                ));
+            }
+            return Some(vec![vec![Some(epoch.to_string())]]);
+        }
+        if sql == sessions::EVENT {
+            let id = params[0];
+            let epoch: u64 = params[1].parse().expect("a numeric epoch");
+            let fenced = sql.contains("AND epoch =");
+            let written = world::state(|state| {
+                let driven = state.driven.get_mut(id).expect("a modelled session");
+                if fenced && driven.epoch != epoch {
+                    return None;
+                }
+                driven.events += 1;
+                if params[3] == "idle" {
+                    driven.since_ms = rt::now_ms();
+                }
+                Some((driven.events, driven.epoch))
+            });
+            let Some((seq, latest)) = written else {
+                return Some(Vec::new());
+            };
+            if latest != epoch {
+                world::violation(format!(
+                    "n{node} wrote event {seq} of session {id} at epoch {epoch} after epoch {latest} claimed it"
+                ));
+            }
+            return Some(vec![vec![Some(seq.to_string())]]);
+        }
+        None
     }
 }
 
@@ -209,6 +289,10 @@ impl Sql for PgSql {
         Box::pin(call(self.node, self.bound_ms, async move {
             let mut answers = Vec::with_capacity(statements.len());
             for each in statements {
+                if let Some(rows) = self.session(each) {
+                    answers.push(rows);
+                    continue;
+                }
                 match statement(self.node, each) {
                     Effect::Rows(rows) => answers.push(rows),
                     Effect::Reap(gone) => {

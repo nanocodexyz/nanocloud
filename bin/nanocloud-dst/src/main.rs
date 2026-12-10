@@ -28,6 +28,9 @@ mod http;
 #[allow(dead_code)]
 #[path = "../../../crates/nanocloud/src/replica.rs"]
 mod replica;
+#[allow(dead_code)]
+#[path = "../../../crates/nanocloud/src/sessions.rs"]
+mod sessions;
 #[path = "../../../crates/nanocloud/src/shards.rs"]
 mod shards;
 

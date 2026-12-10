@@ -56,6 +56,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        {{- if and .Values.platform.enabled .Values.platform.credentialsSecret }}
+        fsGroup: 65532
+        {{- end }}
         seccompProfile: {type: RuntimeDefault}
       initContainers:
         - name: migrate
@@ -104,6 +107,18 @@ spec:
             - hand_privileged={{ ternary 1 0 .Values.hands.kata.privileged }}
             - hand_start_ms={{ .Values.hands.kata.startMs }}
             {{- end }}
+            {{- with .Values.platform }}
+            {{- if .enabled }}
+            - platform=1
+            - platform_pool={{ .pool }}
+            - drivers_max={{ .driversMax }}
+            - session_idle_ms={{ .sessionIdleMs }}
+            - events_wait_ms_max={{ .eventsWaitMsMax }}
+            {{- if .credentialsSecret }}
+            - credentials=/credentials
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- range $key, $value := .Values.api.extraArgs }}
             - {{ $key }}={{ $value }}
             {{- end }}
@@ -132,6 +147,13 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: ["ALL"]}
           resources: {{- toYaml .Values.api.resources | nindent 12 }}
+          {{- if and .Values.platform.enabled .Values.platform.credentialsSecret }}
+          volumeMounts:
+            - {name: credentials, mountPath: /credentials, readOnly: true}
+      volumes:
+        - name: credentials
+          secret: {secretName: {{ .Values.platform.credentialsSecret }}, defaultMode: 0440}
+          {{- end }}
       {{- with .Values.api.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

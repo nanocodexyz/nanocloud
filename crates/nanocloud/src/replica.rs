@@ -21,6 +21,7 @@ use crate::{
     clock::Instant,
     hands::{CALL_SLACK_MS, HandError, Hands},
     http::{Conn, Method, Out, Overflow, Pool, Request, Shelf, Store},
+    sessions,
     shards::Shards,
 };
 
@@ -47,6 +48,7 @@ pub struct Settings {
     pub forwards_max: usize,
     pub forward_idle: usize,
     pub members_max: usize,
+    pub platform_bytes: usize,
     pub limits: Limits,
 }
 
@@ -65,6 +67,7 @@ impl Settings {
             .fold_bytes_max()
             .max(self.limits.log_bytes_max())
             .max(admin)
+            .max(self.platform_bytes)
     }
 
     pub fn output_bytes(&self) -> usize {
@@ -364,6 +367,7 @@ pub struct Shared {
     counters: Counters,
     hands: Hands,
     lanes: Box<[Handle]>,
+    platform: Option<Arc<dyn sessions::Platform>>,
 }
 
 impl Shared {
@@ -390,6 +394,7 @@ pub struct Stores {
     pub expiring: Box<[Arc<PgSql>]>,
     pub log: Arc<Log>,
     pub data: Arc<Parts>,
+    pub platform: Option<Arc<dyn sessions::Platform>>,
 }
 
 pub async fn serve(
@@ -437,7 +442,12 @@ pub async fn serve(
         settings,
         hands,
         lanes,
+        platform: stores.platform,
     });
+    if let Some(platform) = shared.platform.clone() {
+        let lane = &shared.lanes[shared.lanes.len() - 1];
+        lane.spawn(reconcile(Arc::clone(&shared), platform));
+    }
     spawn(keep(Arc::clone(&shared), received));
     spawn(reap(Arc::clone(&shared)));
     spawn(renew(Arc::clone(&shared)));
@@ -526,7 +536,13 @@ async fn route(shared: &Arc<Shared>, request: &Request<'_>, out: &mut Out) -> u1
         }
         (method, path) => match path.strip_prefix("scope/") {
             Some(rest) => scoped(shared, request, method, rest, query, out).await,
-            None => missing(out),
+            None => match &shared.platform {
+                Some(platform) if path.starts_with("v1/") => platform
+                    .route(&**shared, request, out)
+                    .await
+                    .unwrap_or_else(|| missing(out)),
+                _ => missing(out),
+            },
         },
     }
 }
@@ -1728,4 +1744,96 @@ async fn terminate(shared: Arc<Shared>) {
     }
     sleep(Duration::from_millis(shared.settings.linger_ms)).await;
     std::process::exit(0);
+}
+
+async fn reconcile(shared: Arc<Shared>, platform: Arc<dyn sessions::Platform>) {
+    let host: Arc<dyn sessions::Host> = Arc::clone(&shared) as Arc<dyn sessions::Host>;
+    let mut drivers = sessions::Drivers::default();
+    loop {
+        sessions::wait(platform.tick_ms()).await;
+        let holding: Vec<(u32, u64)> = if shared.draining.load(Ordering::Relaxed) {
+            Vec::new()
+        } else {
+            shared
+                .holding()
+                .into_iter()
+                .filter(|(part, _)| {
+                    shared
+                        .owner(Partition(*part))
+                        .is_some_and(|owner| owner.fresh(shared.settings.lease_ms).is_ok())
+                })
+                .collect()
+        };
+        if let Err(error) = drivers.tick(&platform, &host, &shared.me, &holding).await {
+            eprintln!("nanocloud: sessions reconcile: {error}");
+        }
+        if let Err(error) = platform.automate(&holding).await {
+            eprintln!("nanocloud: automations: {error}");
+        }
+    }
+}
+
+impl sessions::Host for Shared {
+    fn partition(&self, scope: &str) -> u32 {
+        self.log.partition(scope).0 % self.log.store().span(0).end
+    }
+
+    fn leased(&self, part: u32) -> Option<u64> {
+        self.owner(Partition(part))
+            .filter(|owner| owner.fresh(self.settings.lease_ms).is_ok())
+            .map(|owner| owner.epoch)
+    }
+
+    fn scope_valid(&self, scope: &str) -> bool {
+        body::scope_valid(scope, &self.settings.limits)
+    }
+
+    fn run<'a>(
+        &'a self,
+        scope: &'a str,
+        lease: u64,
+        script: &'a str,
+        budget: usize,
+    ) -> sessions::Boxed<'a, Result<(i64, String), String>> {
+        Box::pin(async move {
+            let part = self.log.partition(scope);
+            if self.leased(part.0) != Some(lease) {
+                return Err(format!(
+                    "partition {} lease {lease} is no longer held here",
+                    part.0
+                ));
+            }
+            let settings = self.hands.settings();
+            if script.len() > settings.script_bytes {
+                return Err(format!(
+                    "script has {} bytes, over the {} byte limit",
+                    script.len(),
+                    settings.script_bytes
+                ));
+            }
+            let budget = budget.min(settings.output_bytes);
+            let (mut claim, retired) = self
+                .hands
+                .claim(scope, lease)
+                .map_err(|error| format!("sandbox: {}", error.kind()))?;
+            if let Some(retired) = retired {
+                Counters::bump(&self.counters.hands_retired);
+                let epoch = self
+                    .owner(self.log.partition(&retired.scope))
+                    .map(|owner| owner.epoch);
+                self.hands.retire(retired, epoch).await;
+            }
+            Counters::bump(&self.counters.runs);
+            let ran = self
+                .hands
+                .run(&mut claim, script, budget)
+                .await
+                .inspect_err(|_| Counters::bump(&self.counters.hand_errors))
+                .map_err(|error| format!("sandbox: {}", error.kind()))?;
+            drop(claim);
+            let output = body::unescape(&ran.output)
+                .map_err(|_| "sandbox output is not escaped text".to_owned())?;
+            Ok((ran.exit, output))
+        })
+    }
 }

@@ -26,6 +26,9 @@ nanocode-kube = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de
 nanocode-shell = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
 nanocode-workspace = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
 nanocode-workspace-fs = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
+nanocode-tool-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e", default-features = false }
+nanocode-sys = { git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
 serde_json = "1"
 
 [patch.crates-io]

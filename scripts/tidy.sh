@@ -11,9 +11,8 @@ pass() { echo "tidy: ok: $*"; }
 
 cd "$REPO"
 
-registry_count=$(grep -c 'registry+' Cargo.lock 2>/dev/null || true)
-[ "$registry_count" -eq 0 ] || fail "Cargo.lock has $registry_count registry+ sources (must be 0)"
-pass "Cargo.lock has 0 registry+ sources"
+deploy/ci/lockfile.sh || fail "Cargo.lock has registry packages nanocode does not lock"
+pass "Cargo.lock registry packages match nanocode's"
 
 for f in crates/nanocloud/src/*.rs bin/nanocloud-dst/src/*.rs bin/nanocloud-tui/src/*.rs; do
     [ -f "$f" ] || continue

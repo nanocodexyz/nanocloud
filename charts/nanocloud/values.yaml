@@ -30,6 +30,14 @@ api:
   tolerations: []
   affinity: {}
 
+platform:
+  enabled: false
+  credentialsSecret: ""
+  pool: 4
+  driversMax: 16
+  sessionIdleMs: 300000
+  eventsWaitMsMax: 20000
+
 hands:
   mode: sandboxless
   max: 64

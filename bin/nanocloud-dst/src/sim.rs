@@ -3,6 +3,8 @@ use std::{cell::RefCell, num::NonZeroU32, rc::Rc, sync::Arc, time::Duration};
 use nanocode_partitions::Partition;
 use turnlog::parted::{ModelParts, PartStore, PartedLog};
 
+use nanocode_durability_core::{Sql, StoreError};
+
 use crate::{
     body::Limits,
     check,
@@ -11,6 +13,7 @@ use crate::{
     http::{Conn, Method, Pool},
     replica,
     rt::{self, CLIENT, Node, PG},
+    sessions::{self, Boxed, Claimed, Host, Platform},
     shards::{Shards, span},
     world,
 };
@@ -22,6 +25,65 @@ const LANES: usize = 2;
 const RESTART_MS: u64 = 1_000;
 const SHARDS_MAX: u32 = 3;
 const SKEW_MS_MAX: u64 = 1_000;
+const SESSIONS_PER_PART: u32 = 2;
+const DRIVERS_MAX: usize = 3;
+const DRIVE_TICKS: (u64, u64) = (5, 40);
+const DRIVE_GAP_MS: (u64, u64) = (50, 500);
+
+struct Mock {
+    sql: Arc<PgSql>,
+}
+
+impl Platform for Mock {
+    fn sql(&self) -> &dyn Sql {
+        &*self.sql
+    }
+
+    fn tick_ms(&self) -> u64 {
+        200
+    }
+
+    fn rest_ms(&self) -> u64 {
+        1_000
+    }
+
+    fn drivers_max(&self) -> usize {
+        DRIVERS_MAX
+    }
+
+    fn route<'a>(
+        &'a self,
+        _host: &'a dyn Host,
+        _request: &'a crate::http::Request<'a>,
+        _out: &'a mut crate::http::Out,
+    ) -> Boxed<'a, Option<u16>> {
+        Box::pin(async { None })
+    }
+
+    fn drive(
+        self: Arc<Self>,
+        _host: Arc<dyn Host>,
+        claimed: Claimed,
+    ) -> Boxed<'static, Result<(), String>> {
+        Box::pin(async move {
+            let ticks = rt::range(DRIVE_TICKS.0, DRIVE_TICKS.1);
+            for tick in 0..=ticks {
+                let kind = if tick == ticks { "idle" } else { "tick" };
+                match sessions::event(&*self.sql, &claimed, 1, kind, "{}").await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(()),
+                    Err(error) => return Err(error.to_string()),
+                }
+                rt::sleep_ms(rt::range(DRIVE_GAP_MS.0, DRIVE_GAP_MS.1)).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn automate<'a>(&'a self, _holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -170,6 +232,7 @@ fn settings(config: &Config, node: Node) -> replica::Settings {
         forwards_max: 8,
         forward_idle: 4,
         members_max: 16,
+        platform_bytes: 0,
         limits: config.limits(),
     }
 }
@@ -221,9 +284,13 @@ fn boot(node: Node) {
                 ))
             })
             .collect();
+        let platform: Arc<dyn Platform> = Arc::new(Mock {
+            sql: Arc::clone(&pgs[0]),
+        });
         let stores = replica::Stores {
             members: Arc::clone(&pgs[0]),
             expiring: pgs[1..].iter().cloned().collect(),
+            platform: Some(platform),
             log,
             data: Arc::new(sharded(DATA_BOUND_MS)),
         };
@@ -563,6 +630,15 @@ async fn main_task() {
     if let Err(failure) = live(&config).await {
         *context.failure.borrow_mut() = Some(failure);
     }
+    let sessions = u64::from(config.parts * SESSIONS_PER_PART);
+    let rounds = sessions.div_ceil(DRIVERS_MAX as u64);
+    let drive_ms = (DRIVE_TICKS.1 + 1) * DRIVE_GAP_MS.1;
+    let deadline = rt::now_ms() + config.lease_ms * 2 + rounds * drive_ms;
+    while rt::now_ms() < deadline
+        && world::state(|state| state.driven.values().any(|driven| driven.events == 0))
+    {
+        wait_ms(100).await;
+    }
     context.done.set(true);
 }
 
@@ -579,6 +655,20 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     rt::reset(seed, FIRST + config.servers);
     rt::world(|world| world.tracing = tracing);
     world::reset(config.faults);
+    world::state(|state| {
+        for index in 0..config.parts * SESSIONS_PER_PART {
+            state.driven.insert(
+                format!("x{index}"),
+                world::Driven {
+                    part: index % config.span(0).end,
+                    epoch: 0,
+                    holder: None,
+                    events: 0,
+                    since_ms: 0,
+                },
+            );
+        }
+    });
     for node in config.nodes() {
         rt::address(node, &address(node));
     }
@@ -631,6 +721,19 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     let mut notes = Vec::new();
     failures.extend(check::audit(&config, &context.models, &ops, &mut notes));
     failures.extend(world::state(|state| std::mem::take(&mut state.violations)));
+    if failures.is_empty() {
+        let idle = world::state(|state| {
+            state
+                .driven
+                .iter()
+                .filter(|(_, driven)| driven.events == 0)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        });
+        if !idle.is_empty() {
+            failures.push(format!("liveness: sessions {idle:?} never wrote an event"));
+        }
+    }
     let fingerprint = check::fingerprint(&ops, rt::now_us());
     let trace = rt::world(|world| std::mem::take(&mut world.trace));
     CONTEXT.with(|slot| slot.borrow_mut().take());

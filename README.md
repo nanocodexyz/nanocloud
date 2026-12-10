@@ -1,6 +1,6 @@
 # nanocloud
 
-Horizontally scalable Rust scope services on Postgres 19, built like nanocode: TigerStyle, bounded and preallocated, and no dependencies outside the nanocode org (`Cargo.lock` has zero registry packages). One Helm chart runs the whole thing on Kubernetes, with hands that are either sandboxless or kata VMs, as in Pyramid.
+Horizontally scalable Rust scope services on Postgres 19, built like nanocode: TigerStyle, bounded and preallocated, and no dependencies outside the nanocode org (a registry package in `Cargo.lock` must be one nanocode itself locks at the pinned rev, with the same version and checksum). One Helm chart runs the whole thing on Kubernetes, with hands that are either sandboxless or kata VMs, as in Pyramid.
 
 ## Architecture
 
@@ -37,6 +37,39 @@ flowchart LR
 | GET | `/healthz`, `/readyz`, `/metrics` | | liveness, readiness, Prometheus |
 | GET | `/admin/held`, `/admin/stats` | | partitions held, counters |
 | POST | `/admin/drain`, `/admin/abort` | | graceful drain, abort; only with `chaos=1` |
+
+## Agents
+
+With `platform=1` a replica also runs Claude and Codex agent sessions through nanocode's own harnesses (the version-pinned Claude Code and Codex prompts), each with one tool, `sandbox_shell`, that runs a script in its scope's hand. A session belongs to a partition of the main database, its scope's partition modulo the main database's partition count (with no shards, simply its scope's partition), so its claim and that partition's fence share one database: the replica holding that partition's lease drives it, and claims it by bumping the session's epoch in a statement that only succeeds while `nanocode_log_fence` shows it holding that partition at that epoch. Every event a driver writes carries its session epoch, so a driver that lost the session can no longer write. The agent's durable state is nanocode's gate log in the same Postgres (`SqlGates::log`), with each session's state summary saved beside the session after every turn, since that log keeps no session index another process could read; so when a replica dies mid-turn the next lease holder reopens the session and resumes the turn from its last committed checkpoint (`turn.resumed`) instead of starting it over. Turns run one at a time per session, in order; each replica drives at most `drivers_max` sessions, oldest pending turn first, and lets a session go after `session_idle_ms` without input.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| POST | `/v1/sessions` | `{"scope","harness":"claude"\|"codex","model"?}` | `{"id","scope","harness","model"}`; `model` defaults to the harness's first model |
+| GET | `/v1/sessions?scope=S` | | `{"sessions":[session]}` |
+| GET | `/v1/sessions/{id}` | | `{"id","scope","harness","model","created_ms","epoch","node","turns","events","state"}` |
+| POST | `/v1/sessions/{id}/prompt` | `{"prompt"}` | `{"id","turn"}`, queued behind earlier turns |
+| POST | `/v1/sessions/{id}/cancel` | | `{"id","cancelled":[turn]}`: every queued or running turn |
+| GET | `/v1/sessions/{id}/events?after=N&wait_ms=W` | | `{"events":[{"seq","at_ms","turn","kind","data"}],"next"}`, at most `events_page` events after `N`, waiting up to `W` ms (at most `events_wait_ms_max`, 20 s) for the first |
+
+`state` is `idle`, `queued` or `started`. `seq` is dense per session from 1, and `next` is the `after` to poll with. Event kinds: `session.opened` `{"epoch","part","lease","node","resumed"}` each time a replica claims the session, `turn.started` or `turn.resumed` `{"epoch"}`, `assistant.delta` and `reasoning.delta` `{"text"}` coalesced every 250 ms, nanocode's own `tool.call`, `tool.result`, `assistant.message` and `run.error` payloads, then `turn.done` `{"final_message"}`, `turn.failed` `{"error"}` or `turn.cancelled`, and `session.idle` when the driver lets the session go. An event whose data does not fit in `event_bytes` is stored as `{"omitted_bytes":N}`, and a page shows one that does not fit its response as the same. A tool's output is cut to `tool_bytes`.
+
+## Automations
+
+An automation owns one session and appends its prompt to it as a new turn on a cron schedule, on a webhook, or by hand.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| POST | `/v1/automations` | `{"scope","prompt","harness"?,"model"?,"cron"?}` | `{"id","session","hook","cron","next_ms"}` |
+| GET | `/v1/automations?scope=S` | | `{"automations":[{"id","session","prompt","cron","next_ms","hook"}]}` |
+| POST | `/v1/automations/{id}/run` | any text, optional | `{"session","turn"}` |
+| POST | `/v1/automations/{id}/delete` | | `{"id","deleted":true}` |
+| POST | `/v1/hooks/{hook}` | any text, optional | `{"session","turn"}` |
+
+Cron is five fields in UTC (`*`, numbers, ranges, lists and `/step`). The replica holding the automation's partition fires a due tick by moving `next_ms` forward with a compare-and-swap in the same statement that queues the turn, so a tick fires once even when two replicas briefly both think they hold the partition, and after downtime the missed ticks fire once together. A run or hook appends its request body to the prompt after a blank line. `hook` is a 32-character secret: anyone who has it can fire the automation.
+
+## Credentials
+
+Sessions sign in with a Claude subscription and a ChatGPT (Codex) subscription, not API keys. `credentials=DIR` (the chart mounts `platform.credentialsSecret` there) seeds Postgres from `DIR/claude.json` (Claude Code's ``/.claude/.credentials.json`) and `DIR/codex.json` (Codex's ``/.codex/auth.json`) when Postgres has none yet; after that Postgres is the source of truth. With `platform=1`, `serve` refuses to start until Postgres or `DIR` holds a Codex login. A replica refreshes an expiring token and writes the result back with a compare-and-swap on the credential's revision, so replicas never race two refreshes onto one rotating refresh token, and the others read the new one. Refreshing rotates the refresh token away from wherever the files were copied from, which then has to sign in again: give nanocloud a login of its own (`claude setup-token`, a separate `codex login`) rather than a copy of one in use.
 
 ## Hands
 
@@ -114,7 +147,7 @@ Failed polls retry after 1 s, doubling to 30 s; 401 or 403 asks for a token, and
 
 ## CI and releases
 
-[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners for every push to master and every pull request: the lockfile check (no registry packages), `cargo fmt`, `clippy -D warnings` and `cargo build --locked --release`, `helm lint` in both hand modes, and `deploy/kind/e2e.sh` for sandboxless hands and for kata hands as real VMs on the runner's KVM. The e2e jobs build the images from the CI binary (`--build-arg BIN=bin-prebuilt --build-context prebuilt=<dir>`); a plain `docker build` compiles from source.
+[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners for every push to master and every pull request: the lockfile check (`deploy/ci/lockfile.sh`), `cargo fmt`, `clippy -D warnings` and `cargo build --locked --release`, `helm lint` in both hand modes, and `deploy/kind/e2e.sh` for sandboxless hands and for kata hands as real VMs on the runner's KVM. The e2e jobs build the images from the CI binary (`--build-arg BIN=bin-prebuilt --build-context prebuilt=<dir>`); a plain `docker build` compiles from source.
 
 To release, set the same version in `Cargo.toml`, `charts/nanocloud/Chart.yaml` (`version` and `appVersion`), land it on master and push the tag `vX.Y.Z`. [The release workflow](.github/workflows/release.yml) builds `linux/amd64` and `linux/arm64` images with provenance and SBOM attestations, pushes `ghcr.io/nanocodexyz/nanocloud:X.Y.Z` and `ghcr.io/nanocodexyz/nanocloud-hand:X.Y.Z` (and `latest` unless the version has a pre-release suffix), pushes the chart to `oci://ghcr.io/nanocodexyz/charts/nanocloud`, and creates a GitHub release with the packaged chart. Running it by hand (`workflow_dispatch`) builds everything without pushing.
 
@@ -122,6 +155,6 @@ To release, set the same version in `Cargo.toml`, `charts/nanocloud/Chart.yaml` 
 helm install nc oci://ghcr.io/nanocodexyz/charts/nanocloud --version X.Y.Z -n nanocloud --create-namespace
 ```
 
-`bin/nanocloud-dst` runs 2 to 4 replicas of the real replica code against a model Postgres under one seeded scheduler with simulated time, network cuts and latency, hard kills, SIGTERMs and store outages, then checks that no acknowledged append is lost, duplicated, reordered or gapped, that every row was written by the epoch holding its partition's fence, that reads and log pages are never stale, that definite refusals never land, that runs replay as documented and a replay answers as the first run did, `seq` included, that no epoch has two owners and that every scope is writable through every replica once faults stop. `nanocloud-dst --seed N --trace` replays one seed, `bin/nanocloud-dst/sweep.sh 0 10000` sweeps seeds in parallel, `TWICE=1` reruns each seed to check determinism, and `bin/nanocloud-dst/mutations.sh` breaks each guarantee in turn and fails unless a seed catches it.
+`bin/nanocloud-dst` runs 2 to 4 replicas of the real replica code against a model Postgres under one seeded scheduler with simulated time, network cuts and latency, hard kills, SIGTERMs and store outages, then checks that no acknowledged append is lost, duplicated, reordered or gapped, that every row was written by the epoch holding its partition's fence, that reads and log pages are never stale, that definite refusals never land, that runs replay as documented and a replay answers as the first run did, `seq` included, that no epoch has two owners, that every scope is writable through every replica once faults stop, that a replica claims an agent session only under the partition epoch it holds and writes its events only at the session epoch it claimed, and that every session gets driven. `nanocloud-dst --seed N --trace` replays one seed, `bin/nanocloud-dst/sweep.sh 0 10000` sweeps seeds in parallel, `TWICE=1` reruns each seed to check determinism, and `bin/nanocloud-dst/mutations.sh` breaks each guarantee in turn and fails unless a seed catches it.
 
 Every setting is a `key=value` argument or a `NANOCLOUD_<KEY>` environment variable; `nanocloud` with no arguments prints them all.

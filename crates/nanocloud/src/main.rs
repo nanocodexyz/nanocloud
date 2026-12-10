@@ -4,7 +4,9 @@ mod drive;
 mod hand;
 mod hands;
 mod http;
+mod platform;
 mod replica;
+mod sessions;
 mod shards;
 
 use std::{collections::BTreeMap, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
@@ -15,7 +17,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -247,6 +249,19 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
         SqlStore::migrate(&*sql)
             .await
             .map_err(|error| format!("migrate workspaces: {error}"))?;
+        let tables: Vec<SqlStatement<'_>> = platform::TABLES
+            .iter()
+            .map(|sql| SqlStatement {
+                sql,
+                params: Vec::new(),
+            })
+            .collect();
+        sql.transaction("nanocloud_migrate_platform", &tables)
+            .await
+            .map_err(|error| format!("migrate platform: {error}"))?;
+        nanocode::gates::log::SqlGates::log(Arc::clone(&sql))
+            .await
+            .map_err(|error| format!("migrate gate log: {error}"))?;
         println!("migrated parts={parts} shards={}", pools.len());
         Ok(())
     })
@@ -301,6 +316,11 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         forwards_max,
         forward_idle: size("forward_idle", forwards_max as u64)?,
         members_max: size("members_max", 64)?,
+        platform_bytes: if options.number("platform", 0)? == 0 {
+            0
+        } else {
+            size("platform_bytes", 65_536)?
+        },
         limits,
     };
     if settings.renew_ms + 2 * settings.renew_deadline_ms >= lease_ms {
@@ -342,6 +362,24 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         &advertise,
     ));
     let shards = log.store().len();
+    let engine = match options.number("platform", 0)? {
+        0 => None,
+        _ => Some((
+            platform::Settings {
+                credentials: options.text("credentials").map(std::path::PathBuf::from),
+                tick_ms: options.number("session_tick_ms", 500)?,
+                rest_ms: options.number("session_rest_ms", 5_000)?,
+                idle_ms: options.number("session_idle_ms", 300_000)?,
+                drivers_max: size("drivers_max", 16)?,
+                tool_bytes: size("tool_bytes", 16_384)?,
+                event_bytes: size("event_bytes", 16_384)?,
+                wait_ms_max: options.number("events_wait_ms_max", 20_000)?,
+                page_rows: size("events_page", 64)?,
+                fires_max: size("fires_max", 16)?,
+            },
+            pg(url, size("platform_pool", 4)?)?,
+        )),
+    };
     let lanes = lanes(threads)?;
     let handles: Box<[nanocode_executor::Handle]> =
         lanes.iter().map(|lane| lane.handle().clone()).collect();
@@ -380,11 +418,29 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             hands.settings().hands_max,
             hands.running_max()
         );
+        let platform: Option<Arc<dyn sessions::Platform>> = match engine {
+            Some((settings, sql)) => {
+                let checked = sql
+                    .transaction(
+                        "nanocloud_check_platform",
+                        &[SqlStatement {
+                            sql: platform::CHECK,
+                            params: Vec::new(),
+                        }],
+                    )
+                    .await;
+                checked.map_err(|error| format!("schema behind (run migrate): {error}"))?;
+                let output_bytes = hands.settings().output_bytes;
+                Some(platform::Engine::open(settings, sql, advertise.clone(), output_bytes).await?)
+            }
+            None => None,
+        };
         let stores = replica::Stores {
             data: sharded(&data, parts)?,
             members,
             expiring: leases[1..].iter().cloned().collect(),
             log,
+            platform,
         };
         replica::serve(stores, settings, hands, handles).await
     })

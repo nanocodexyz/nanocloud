@@ -1,0 +1,1412 @@
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+
+use nanocode::gates::GateStateStore;
+use nanocode::{
+    HarnessFamily, ModelSelection, Nanocode, PromptRequest, Thinking, Turn,
+    agent::events::AgentEventKind,
+    claude::subscription::{
+        ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
+        ClaudeSubscriptionHost, ClaudeSubscriptionHostError, ClaudeSubscriptionHttpRequest,
+        ClaudeSubscriptionHttpResponse, ClaudeSubscriptionStoreValue,
+    },
+    codex::auth::{
+        ChatGptCredentialSeed, ChatGptSubscription, ChatGptSubscriptionHost, SubscriptionCommit,
+        SubscriptionFuture, SubscriptionHostError, SubscriptionHttpRequest,
+        SubscriptionHttpResponse, SubscriptionStoreValue,
+    },
+};
+use nanocode_durability_core::{
+    KnownSummary, Sql, SqlStatement, StateStore, StateSummary, StoreError,
+};
+use nanocode_store_sql::PgSql;
+use nanocode_sync::Atom;
+use nanocode_tool_host::{FunctionHandler, FunctionTool, ToolContext, Tools, embedded::HostFuture};
+use serde_json::{Value, json};
+
+use crate::{
+    body,
+    clock::Instant,
+    http::{Method, Out, Request},
+    sessions::{self, Boxed, Claimed, Host},
+};
+
+const SHELL_TOOL: &str = "sandbox_shell";
+const CLAUDE_KEY: &str = "claude";
+const CODEX_KEY: &str = "codex";
+const ID_BYTES_MAX: usize = 64;
+const DELTA_MS: u64 = 250;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MINUTE_MS: u64 = 60_000;
+const DAY_MINUTES: u64 = 1_440;
+const CRON_DAYS_MAX: u64 = 4 * 366;
+const ENVELOPE_VERSION: u64 = 1;
+const EVENT_SYNTAX_BYTES: usize = 96;
+const PAGE_SYNTAX_BYTES: usize = 48;
+
+pub const TABLES: [&str; 9] = [
+    "CREATE TABLE IF NOT EXISTS nanocloud_session (id TEXT PRIMARY KEY, scope TEXT NOT NULL, part INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, created_ms BIGINT NOT NULL, epoch BIGINT NOT NULL DEFAULT 0, node TEXT, turns BIGINT NOT NULL DEFAULT 0, events BIGINT NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS nanocloud_session_scope ON nanocloud_session (scope, created_ms)",
+    "CREATE TABLE IF NOT EXISTS nanocloud_session_input (session TEXT NOT NULL, turn BIGINT NOT NULL, prompt TEXT NOT NULL, created_ms BIGINT NOT NULL, state TEXT NOT NULL, cancel BOOLEAN NOT NULL DEFAULT FALSE, origin TEXT NOT NULL, PRIMARY KEY (session, turn))",
+    "CREATE INDEX IF NOT EXISTS nanocloud_session_input_open ON nanocloud_session_input (session, turn) WHERE state IN ('queued', 'started')",
+    "CREATE TABLE IF NOT EXISTS nanocloud_session_event (session TEXT NOT NULL, seq BIGINT NOT NULL, at_ms BIGINT NOT NULL, turn BIGINT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (session, seq))",
+    "CREATE TABLE IF NOT EXISTS nanocloud_automation (id TEXT PRIMARY KEY, scope TEXT NOT NULL, part INTEGER NOT NULL, session TEXT NOT NULL, prompt TEXT NOT NULL, cron TEXT, next_ms BIGINT, hook TEXT NOT NULL UNIQUE, created_ms BIGINT NOT NULL, deleted BOOLEAN NOT NULL DEFAULT FALSE)",
+    "CREATE INDEX IF NOT EXISTS nanocloud_automation_due ON nanocloud_automation (next_ms) WHERE deleted = FALSE AND cron IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS nanocloud_credential (name TEXT PRIMARY KEY, revision BIGINT NOT NULL, payload TEXT NOT NULL)",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS summary TEXT",
+];
+pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation WHERE false";
+
+const SESSION_NEW: &str = "INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id";
+macro_rules! session_columns {
+    () => {
+        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), 'idle') FROM nanocloud_session s"
+    };
+}
+const SESSION_ONE: &str = concat!(session_columns!(), " WHERE s.id = $1::text");
+const SESSION_SCOPE: &str = concat!(
+    session_columns!(),
+    " WHERE s.scope = $1::text ORDER BY s.created_ms DESC LIMIT CAST($2::text AS BIGINT)"
+);
+const PROMPT: &str = "WITH t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = $1::text RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING CAST(turn AS TEXT)";
+const CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE session = $1::text AND state IN ('queued', 'started') RETURNING CAST(turn AS TEXT)";
+const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY seq LIMIT CAST($3::text AS BIGINT)";
+const LOADED: &str = "SELECT harness, model, summary FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
+const SUMMARY: &str = "UPDATE nanocloud_session SET summary = $3::text WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT) RETURNING id";
+const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY turn LIMIT 1";
+const CANCELLED: &str = "SELECT CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND turn = CAST($2::text AS BIGINT)";
+const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
+const AUTOMATION_NEW: &str = "WITH s AS (INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id) INSERT INTO nanocloud_automation (id, scope, part, session, prompt, cron, next_ms, hook, created_ms) SELECT substr(md5(random()::text || 'automation' || clock_timestamp()::text), 1, 20), $1::text, CAST($2::text AS INTEGER), s.id, $5::text, NULLIF($6::text, ''), CAST(NULLIF($7::text, '') AS BIGINT), substr(md5(random()::text || 'hook' || clock_timestamp()::text), 1, 32), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) FROM s RETURNING id, session, hook";
+const AUTOMATIONS: &str = "SELECT id, session, prompt, coalesce(cron, ''), coalesce(CAST(next_ms AS TEXT), ''), hook FROM nanocloud_automation WHERE scope = $1::text AND deleted = FALSE ORDER BY created_ms LIMIT CAST($2::text AS BIGINT)";
+const AUTOMATION_DELETE: &str = "UPDATE nanocloud_automation SET deleted = TRUE WHERE id = $1::text AND deleted = FALSE RETURNING id";
+const RUN_BY_ID: &str = "WITH a AS (SELECT session, prompt FROM nanocloud_automation WHERE id = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, CAST(turn AS TEXT)";
+const RUN_BY_HOOK: &str = "WITH a AS (SELECT session, prompt FROM nanocloud_automation WHERE hook = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, CAST(turn AS TEXT)";
+const DUE: &str = "SELECT id, cron, CAST(next_ms AS TEXT), CAST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_automation WHERE deleted = FALSE AND cron IS NOT NULL AND next_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AND CAST(part AS TEXT) = ANY(string_to_array($1::text, ',')) ORDER BY next_ms LIMIT CAST($2::text AS BIGINT)";
+const FIRE: &str = "WITH a AS (UPDATE nanocloud_automation SET next_ms = CAST($3::text AS BIGINT) WHERE id = $1::text AND next_ms = CAST($2::text AS BIGINT) AND deleted = FALSE RETURNING session, prompt), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', 'cron' FROM t RETURNING session, CAST(turn AS TEXT)";
+const CREDENTIAL: &str =
+    "SELECT CAST(revision AS TEXT), payload FROM nanocloud_credential WHERE name = $1::text";
+const CREDENTIAL_FIRST: &str = "INSERT INTO nanocloud_credential (name, revision, payload) VALUES ($1::text, 1, $2::text) ON CONFLICT (name) DO NOTHING RETURNING CAST(revision AS TEXT)";
+const CREDENTIAL_NEXT: &str = "UPDATE nanocloud_credential SET revision = revision + 1, payload = $3::text WHERE name = $1::text AND revision = CAST($2::text AS BIGINT) RETURNING CAST(revision AS TEXT)";
+
+pub struct Settings {
+    pub credentials: Option<PathBuf>,
+    pub tick_ms: u64,
+    pub rest_ms: u64,
+    pub idle_ms: u64,
+    pub drivers_max: usize,
+    pub tool_bytes: usize,
+    pub event_bytes: usize,
+    pub wait_ms_max: u64,
+    pub page_rows: usize,
+    pub fires_max: usize,
+}
+
+#[derive(Clone)]
+struct Route {
+    scope: String,
+    lease: u64,
+    host: Arc<dyn Host>,
+}
+
+type Routes = Arc<Atom<BTreeMap<String, Route>>>;
+
+pub struct Engine {
+    settings: Settings,
+    sql: Arc<PgSql>,
+    runtime: Nanocode,
+    logs: nanocode::gates::GateLogs,
+    routes: Routes,
+    me: String,
+}
+
+struct Routed {
+    routes: Routes,
+    id: String,
+}
+
+impl Drop for Routed {
+    fn drop(&mut self) {
+        self.routes.update(|routes| routes.remove(&self.id));
+    }
+}
+
+struct Shell {
+    routes: Routes,
+    budget: usize,
+}
+
+impl FunctionHandler for Shell {
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Value, String>> {
+        let session = context.session_id().to_owned();
+        Box::pin(async move {
+            let script = input
+                .get("script")
+                .and_then(Value::as_str)
+                .ok_or("sandbox_shell needs a script string")?;
+            let route = self
+                .routes
+                .read(|routes| routes.get(&session).cloned())
+                .ok_or("this session no longer holds its sandbox")?;
+            let (exit, output) = route
+                .host
+                .run(&route.scope, route.lease, script, self.budget)
+                .await?;
+            Ok(json!({ "exit": exit, "output": output }))
+        })
+    }
+}
+
+fn cell(row: &[Option<String>], index: usize) -> Result<&str, StoreError> {
+    row.get(index)
+        .and_then(Option::as_deref)
+        .ok_or_else(|| StoreError::Backend(format!("row lacks column {index}")))
+}
+
+fn number(row: &[Option<String>], index: usize) -> Result<u64, StoreError> {
+    cell(row, index)?
+        .parse()
+        .map_err(|_| StoreError::Backend(format!("column {index} is not a number")))
+}
+
+async fn one(
+    sql: &dyn Sql,
+    name: &'static str,
+    statement: &'static str,
+    params: &[&str],
+) -> Result<Vec<Vec<Option<String>>>, StoreError> {
+    let mut answers = sql
+        .transaction(
+            name,
+            &[SqlStatement {
+                sql: statement,
+                params: params.to_vec(),
+            }],
+        )
+        .await?;
+    Ok(answers.pop().unwrap_or_default())
+}
+
+struct Credentials {
+    sql: Arc<PgSql>,
+    http: nanocode_http::Client,
+}
+
+impl Credentials {
+    async fn load(&self, key: &str) -> Result<(u64, Option<String>), StoreError> {
+        let rows = one(&*self.sql, "nanocloud_credential", CREDENTIAL, &[key]).await?;
+        match rows.first() {
+            Some(row) => Ok((number(row, 0)?, Some(cell(row, 1)?.to_owned()))),
+            None => Ok((0, None)),
+        }
+    }
+
+    async fn swap(
+        &self,
+        key: &str,
+        expected: u64,
+        payload: &str,
+    ) -> Result<Result<u64, u64>, StoreError> {
+        let rows = if expected == 0 {
+            one(
+                &*self.sql,
+                "nanocloud_credential_first",
+                CREDENTIAL_FIRST,
+                &[key, payload],
+            )
+            .await?
+        } else {
+            let expected = expected.to_string();
+            one(
+                &*self.sql,
+                "nanocloud_credential_next",
+                CREDENTIAL_NEXT,
+                &[key, &expected, payload],
+            )
+            .await?
+        };
+        match rows.first() {
+            Some(row) => Ok(Ok(number(row, 0)?)),
+            None => Ok(Err(self.load(key).await?.0)),
+        }
+    }
+}
+
+impl ClaudeSubscriptionHost for Credentials {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> nanocode::claude::ClaudeAuthFuture<
+        'a,
+        Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(async move {
+            let (revision, payload) = Credentials::load(self, key)
+                .await
+                .map_err(|_| ClaudeSubscriptionHostError)?;
+            Ok(ClaudeSubscriptionStoreValue { revision, payload })
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a str,
+        expected_revision: u64,
+        payload: &'a str,
+    ) -> nanocode::claude::ClaudeAuthFuture<
+        'a,
+        Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(async move {
+            match self.swap(key, expected_revision, payload).await {
+                Ok(Ok(revision)) => Ok(ClaudeSubscriptionCommit::Committed(revision)),
+                Ok(Err(revision)) => Ok(ClaudeSubscriptionCommit::Conflict(revision)),
+                Err(_) => Err(ClaudeSubscriptionHostError),
+            }
+        })
+    }
+
+    fn request(
+        &self,
+        request: ClaudeSubscriptionHttpRequest,
+    ) -> nanocode::claude::ClaudeAuthFuture<
+        '_,
+        Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError>,
+    > {
+        Box::pin(async move {
+            request
+                .send(&self.http)
+                .await
+                .map_err(|_| ClaudeSubscriptionHostError)
+        })
+    }
+}
+
+struct CodexCredentials(Arc<Credentials>);
+
+impl ChatGptSubscriptionHost for CodexCredentials {
+    fn load<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> SubscriptionFuture<'a, Result<SubscriptionStoreValue, SubscriptionHostError>> {
+        Box::pin(async move {
+            let (revision, payload) = self
+                .0
+                .load(key)
+                .await
+                .map_err(|error| SubscriptionHostError::new(error.to_string()))?;
+            Ok(SubscriptionStoreValue { revision, payload })
+        })
+    }
+
+    fn compare_and_swap<'a>(
+        &'a self,
+        key: &'a str,
+        expected_revision: u64,
+        payload: &'a str,
+    ) -> SubscriptionFuture<'a, Result<SubscriptionCommit, SubscriptionHostError>> {
+        Box::pin(async move {
+            match self.0.swap(key, expected_revision, payload).await {
+                Ok(Ok(revision)) => Ok(SubscriptionCommit::Committed(revision)),
+                Ok(Err(revision)) => Ok(SubscriptionCommit::Conflict(revision)),
+                Err(error) => Err(SubscriptionHostError::new(error.to_string())),
+            }
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        request: SubscriptionHttpRequest,
+    ) -> SubscriptionFuture<'a, Result<SubscriptionHttpResponse, SubscriptionHostError>> {
+        Box::pin(async move {
+            request
+                .send(&self.0.http, AUTH_TIMEOUT)
+                .await
+                .map_err(|error| SubscriptionHostError::new(error.to_string()))
+        })
+    }
+}
+
+fn read_json(dir: Option<&PathBuf>, name: &str) -> Result<Option<Value>, String> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let path = dir.join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn claude_envelope(credentials: &Value) -> Result<String, String> {
+    let oauth = credentials
+        .get("claudeAiOauth")
+        .ok_or("claude.json lacks claudeAiOauth")?;
+    let field = |name: &str| {
+        oauth
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("claude.json lacks claudeAiOauth.{name}"))
+    };
+    let config = serde_json::to_vec(&ClaudeSubscriptionConfig::default())
+        .map_err(|error| format!("claude config: {error}"))?;
+    let binding = nanocode_sys::base64::URL_SAFE_NO_PAD
+        .encode(nanocode_digest::Sha256::digest(&config).as_ref());
+    let envelope = json!({
+        "version": ENVELOPE_VERSION,
+        "binding": binding,
+        "state": {
+            "kind": "Validating",
+            "token": {
+                "access": field("accessToken")?,
+                "refresh": field("refreshToken")?,
+                "expires_at": field("expiresAt")?,
+                "scopes": field("scopes")?,
+                "refresh_expires_at": null,
+                "expected_account": null,
+                "expected_organization": null,
+            },
+            "prior": null,
+        },
+    });
+    serde_json::to_string(&envelope).map_err(|error| format!("claude envelope: {error}"))
+}
+
+fn codex_seed(auth: &Value) -> Result<ChatGptCredentialSeed, String> {
+    let tokens = auth.get("tokens").ok_or("codex.json lacks tokens")?;
+    let field = |name: &str| {
+        tokens
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("codex.json lacks tokens.{name}"))
+    };
+    Ok(ChatGptCredentialSeed::new(
+        field("access_token")?,
+        field("refresh_token")?,
+        field("account_id")?,
+        false,
+    ))
+}
+
+impl Engine {
+    pub async fn open(
+        settings: Settings,
+        sql: Arc<PgSql>,
+        me: String,
+        output_bytes: usize,
+    ) -> Result<Arc<Self>, String> {
+        let gates = nanocode::gates::log::SqlGates::log(Arc::clone(&sql))
+            .await
+            .map_err(|error| format!("gate log: {error}"))?;
+        let (store, logs) = nanocode::gates::gate_sessions(
+            Arc::new(gates),
+            Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
+        );
+        let store =
+            nanocode::session_store(store).map_err(|error| format!("session store: {error}"))?;
+        let http = nanocode::ClaudeClient::http_client();
+        let credentials = Arc::new(Credentials {
+            sql: Arc::clone(&sql),
+            http: nanocode_http::client(),
+        });
+        if let Some(claude) = read_json(settings.credentials.as_ref(), "claude.json")? {
+            let (revision, payload) = credentials
+                .load(CLAUDE_KEY)
+                .await
+                .map_err(|error| format!("credentials: {error}"))?;
+            if revision == 0 && payload.is_none() {
+                let envelope = claude_envelope(&claude)?;
+                let seeded = credentials
+                    .swap(CLAUDE_KEY, 0, &envelope)
+                    .await
+                    .map_err(|error| format!("credentials: {error}"))?;
+                eprintln!("nanocloud: claude credentials seeded={}", seeded.is_ok());
+            }
+        }
+        let subscription = ClaudeSubscription::new(
+            Arc::clone(&credentials) as Arc<dyn ClaudeSubscriptionHost>,
+            CLAUDE_KEY,
+            ClaudeSubscriptionConfig::default(),
+        )
+        .map_err(|error| format!("claude subscription: {error}"))?;
+        let claude = nanocode::ClaudeClient::subscription(http, Arc::new(subscription));
+        let seed = read_json(settings.credentials.as_ref(), "codex.json")?
+            .map(|auth| codex_seed(&auth))
+            .transpose()?;
+        let codex =
+            ChatGptSubscription::open(CodexCredentials(Arc::clone(&credentials)), CODEX_KEY, seed)
+                .await
+                .map_err(|error| format!("codex subscription: {error}"))?;
+        let auth = codex
+            .authorization()
+            .await
+            .map_err(|error| format!("codex authorization: {error}"))?;
+        let openai = nanocode::OpenAi::builder(auth)
+            .build()
+            .map_err(|error| format!("openai client: {error}"))?;
+        let routes: Routes = Arc::new(Atom::new(BTreeMap::new()));
+        let shell = FunctionTool::new(
+            SHELL_TOOL,
+            "Run a shell script in this session's sandbox. The working directory /work persists across calls and across the sessions of the same scope. Returns the exit code and the combined output, cut to the output budget.",
+            json!({
+                "type": "object",
+                "properties": { "script": { "type": "string", "description": "The shell script to run." } },
+                "required": ["script"],
+                "additionalProperties": false,
+            }),
+            Arc::new(Shell {
+                routes: Arc::clone(&routes),
+                budget: settings.tool_bytes.min(output_bytes),
+            }),
+        );
+        let tools = Tools::builder()
+            .workspace(false)
+            .web_search(false)
+            .tool(shell)
+            .build()
+            .map_err(|error| format!("tools: {error}"))?;
+        let runtime = Nanocode::builder()
+            .claude(nanocode::ClaudeHarness::new(claude).direct_tools_for(|_| true))
+            .openai(nanocode::CodexHarness::new(openai))
+            .tools(tools)
+            .without_cua()
+            .runner_management(false)
+            .thinking(Thinking::Low)
+            .durability(store.clone())
+            .gate_turns(Arc::clone(logs.facts()))
+            .build_async()
+            .await
+            .map_err(|error| format!("runtime: {error}"))?;
+        Ok(Arc::new(Self {
+            settings,
+            sql,
+            runtime,
+            logs,
+            routes,
+            me,
+        }))
+    }
+
+    async fn emit(
+        &self,
+        claimed: &Claimed,
+        turn: u64,
+        kind: &str,
+        data: &Value,
+    ) -> Result<bool, String> {
+        let mut text = data.to_string();
+        if text.len() > self.settings.event_bytes {
+            text = json!({ "omitted_bytes": text.len() }).to_string();
+        }
+        sessions::event(&*self.sql, claimed, turn, kind, &text)
+            .await
+            .map(|seq| seq.is_some())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn save_summary(&self, claimed: &Claimed) -> Result<bool, String> {
+        let summary = GateStateStore::new(Arc::clone(self.logs.facts()))
+            .read_summary(&claimed.id)
+            .await
+            .map_err(|error| format!("read summary: {error}"))?
+            .ok_or("the opened session has no summary")?;
+        let summary = serde_json::to_string(&summary).map_err(|error| error.to_string())?;
+        let epoch = claimed.epoch.to_string();
+        one(
+            &*self.sql,
+            "nanocloud_session_summary",
+            SUMMARY,
+            &[&claimed.id, &epoch, &summary],
+        )
+        .await
+        .map(|rows| !rows.is_empty())
+        .map_err(|error| error.to_string())
+    }
+
+    async fn settle(&self, claimed: &Claimed, turn: u64, state: &str) -> Result<bool, String> {
+        let (epoch, turn) = (claimed.epoch.to_string(), turn.to_string());
+        one(
+            &*self.sql,
+            "nanocloud_input_settle",
+            SETTLE,
+            &[&claimed.id, &epoch, &turn, state],
+        )
+        .await
+        .map(|rows| !rows.is_empty())
+        .map_err(|error| error.to_string())
+    }
+
+    async fn cancelled(&self, id: &str, turn: u64) -> Result<bool, String> {
+        let turn = turn.to_string();
+        let rows = one(
+            &*self.sql,
+            "nanocloud_input_cancelled",
+            CANCELLED,
+            &[id, &turn],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(Option::as_deref)
+            == Some("1"))
+    }
+
+    async fn driving(self: Arc<Self>, host: Arc<dyn Host>, claimed: Claimed) -> Result<(), String> {
+        let epoch = claimed.epoch.to_string();
+        let rows = one(
+            &*self.sql,
+            "nanocloud_session_load",
+            LOADED,
+            &[&claimed.id, &epoch],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some(row) = rows.first() else {
+            return Ok(());
+        };
+        let harness = cell(row, 0).map_err(|error| error.to_string())?.to_owned();
+        let model = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
+        let summary = row.get(2).cloned().flatten();
+        self.routes.update(|routes| {
+            routes.insert(
+                claimed.id.clone(),
+                Route {
+                    scope: claimed.scope.clone(),
+                    lease: claimed.lease,
+                    host: Arc::clone(&host),
+                },
+            )
+        });
+        let _routed = Routed {
+            routes: Arc::clone(&self.routes),
+            id: claimed.id.clone(),
+        };
+        let resumed = self
+            .logs
+            .holds(&claimed.id)
+            .await
+            .map_err(|error| format!("gate log: {error}"))?;
+        let opened = if resumed {
+            let summary =
+                summary.ok_or("the gate log holds this session but no summary was saved")?;
+            let summary: StateSummary = serde_json::from_str(&summary)
+                .map_err(|error| format!("saved summary: {error}"))?;
+            GateStateStore::new(Arc::clone(self.logs.facts()))
+                .remember_summaries(vec![KnownSummary {
+                    state_id: claimed.id.clone(),
+                    revision: 0,
+                    summary: Some(summary),
+                }])
+                .await
+                .map_err(|error| format!("remember summary: {error}"))?;
+            self.runtime.open_session(&claimed.id).await
+        } else {
+            let family =
+                HarnessFamily::from_str(&harness).map_err(|error| format!("harness: {error}"))?;
+            self.runtime
+                .spawn()
+                .session_id(claimed.id.clone())
+                .harness_model(ModelSelection::new(family, model))
+                .build()
+                .await
+        };
+        let (agent, _events) = opened.map_err(|error| format!("open session: {error}"))?;
+        if !self.save_summary(&claimed).await? {
+            return Ok(());
+        }
+        let opened = json!({ "epoch": claimed.epoch, "part": claimed.part, "lease": claimed.lease, "node": self.me, "resumed": resumed });
+        if !self.emit(&claimed, 0, "session.opened", &opened).await? {
+            return Ok(());
+        }
+        let mut idle = Instant::now();
+        loop {
+            let rows = one(
+                &*self.sql,
+                "nanocloud_input_next",
+                NEXT_INPUT,
+                &[&claimed.id],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let Some(row) = rows.first() else {
+                if idle.elapsed() >= Duration::from_millis(self.settings.idle_ms) {
+                    agent
+                        .flush()
+                        .await
+                        .map_err(|error| format!("flush: {error}"))?;
+                    let closed = json!({ "epoch": claimed.epoch });
+                    self.emit(&claimed, 0, "session.idle", &closed).await?;
+                    return Ok(());
+                }
+                sessions::wait(self.settings.tick_ms).await;
+                continue;
+            };
+            let turn = number(row, 0).map_err(|error| error.to_string())?;
+            let prompt = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
+            let started = cell(row, 2).map_err(|error| error.to_string())? == "started";
+            let cancel = cell(row, 3).map_err(|error| error.to_string())? == "1";
+            if cancel && !started {
+                if !self
+                    .emit(&claimed, turn, "turn.cancelled", &json!({}))
+                    .await?
+                    || !self.settle(&claimed, turn, "cancelled").await?
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            let kind = if started {
+                "turn.resumed"
+            } else {
+                "turn.started"
+            };
+            if !self
+                .emit(&claimed, turn, kind, &json!({ "epoch": claimed.epoch }))
+                .await?
+                || !self.settle(&claimed, turn, "started").await?
+            {
+                return Ok(());
+            }
+            let request = PromptRequest::new(prompt).request_id(format!("{}-{turn}", claimed.id));
+            let ended = match agent.prompt(request).await {
+                Ok(running) => self.follow(&claimed, turn, running).await?,
+                Err(error) => Err(error.to_string()),
+            };
+            let Some(ended) = ended.transpose() else {
+                return Ok(());
+            };
+            let (kind, state, data) = match ended {
+                Ok(message) => ("turn.done", "done", json!({ "final_message": message })),
+                Err(error) => ("turn.failed", "failed", json!({ "error": error })),
+            };
+            if !self.emit(&claimed, turn, kind, &data).await?
+                || !self.settle(&claimed, turn, state).await?
+                || !self.save_summary(&claimed).await?
+            {
+                return Ok(());
+            }
+            idle = Instant::now();
+        }
+    }
+
+    async fn follow(
+        &self,
+        claimed: &Claimed,
+        turn: u64,
+        running: Turn,
+    ) -> Result<Result<Option<String>, String>, String> {
+        let Turn {
+            mut events,
+            mut result,
+            control,
+            ..
+        } = running;
+        let tick = Duration::from_millis(DELTA_MS);
+        let mut delta = String::new();
+        let mut reasoning = String::new();
+        let mut cancelling = false;
+        let mut checked = Instant::now();
+        let ended = loop {
+            let polled = nanocode_executor::timeout(tick, &mut result).await;
+            let mut forward = Vec::new();
+            while let Some(event) = events.try_recv() {
+                let payload: Value =
+                    serde_json::from_str(event.payload.get()).unwrap_or(Value::Null);
+                let text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match event.kind {
+                    AgentEventKind::AssistantDelta => delta.push_str(text),
+                    AgentEventKind::ReasoningSummaryDelta => reasoning.push_str(text),
+                    AgentEventKind::ToolCall
+                    | AgentEventKind::ToolResult
+                    | AgentEventKind::RunError
+                    | AgentEventKind::AssistantMessage => {
+                        let kind = serde_json::to_value(event.kind)
+                            .ok()
+                            .and_then(|kind| kind.as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        forward.push((kind, payload));
+                    }
+                    _ => {}
+                }
+            }
+            for (buffer, kind) in [
+                (&mut reasoning, "reasoning.delta"),
+                (&mut delta, "assistant.delta"),
+            ] {
+                if !buffer.is_empty() {
+                    let data = json!({ "text": std::mem::take(buffer) });
+                    if !self.emit(claimed, turn, kind, &data).await? {
+                        return Ok(Ok(None));
+                    }
+                }
+            }
+            for (kind, payload) in forward {
+                if !self.emit(claimed, turn, &kind, &payload).await? {
+                    return Ok(Ok(None));
+                }
+            }
+            if let Ok(ended) = polled {
+                break ended;
+            }
+            if !cancelling && checked.elapsed() >= Duration::from_millis(self.settings.tick_ms) {
+                checked = Instant::now();
+                if self.cancelled(&claimed.id, turn).await? {
+                    cancelling = true;
+                    control
+                        .cancel()
+                        .await
+                        .map_err(|error| format!("cancel: {error}"))?;
+                }
+            }
+        };
+        Ok(ended
+            .map(|result| Some(result.final_message().to_owned()))
+            .map_err(|error| error.to_string()))
+    }
+
+    async fn api(
+        &self,
+        host: &dyn Host,
+        request: &Request<'_>,
+        out: &mut Out,
+    ) -> Option<Result<u16, Fault>> {
+        let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
+        let rest = path.trim_start_matches('/').strip_prefix("v1/")?;
+        let segments: Vec<&str> = rest.split('/').collect();
+        let answer = match (request.method, segments.as_slice()) {
+            (Method::Post, ["sessions"]) => self.create(host, request, out).await,
+            (Method::Get, ["sessions"]) => self.list(query, out).await,
+            (Method::Get, ["sessions", id]) => self.show(id, out).await,
+            (Method::Post, ["sessions", id, "prompt"]) => self.prompt(id, request, out).await,
+            (Method::Post, ["sessions", id, "cancel"]) => self.cancel(id, out).await,
+            (Method::Get, ["sessions", id, "events"]) => self.events(id, query, out).await,
+            (Method::Post, ["automations"]) => self.automate(host, request, out).await,
+            (Method::Get, ["automations"]) => self.automations(query, out).await,
+            (Method::Post, ["automations", id, "delete"]) => self.delete(id, out).await,
+            (Method::Post, ["automations", id, "run"]) => {
+                self.fire(RUN_BY_ID, id, request, "manual", out).await
+            }
+            (Method::Post, ["hooks", hook]) => {
+                self.fire(RUN_BY_HOOK, hook, request, "hook", out).await
+            }
+            _ => return None,
+        };
+        Some(answer)
+    }
+
+    async fn create(
+        &self,
+        host: &dyn Host,
+        request: &Request<'_>,
+        out: &mut Out,
+    ) -> Result<u16, Fault> {
+        let parsed = parsed(request.body)?;
+        let (scope, harness, model) = selection(host, &parsed)?;
+        let part = host.partition(&scope).to_string();
+        let rows = self
+            .query(
+                "nanocloud_session_new",
+                SESSION_NEW,
+                &[&scope, &part, &harness, &model],
+            )
+            .await?;
+        let id = rows
+            .first()
+            .map(|row| cell(row, 0))
+            .transpose()?
+            .ok_or(Fault::Store)?;
+        reply(
+            out,
+            &json!({ "id": id, "scope": scope, "harness": harness, "model": model }),
+        )
+    }
+
+    async fn list(&self, query: &str, out: &mut Out) -> Result<u16, Fault> {
+        let scope = parameter(query, "scope").ok_or(Fault::Bad("scope"))?;
+        let limit = self.settings.page_rows.to_string();
+        let rows = self
+            .query("nanocloud_sessions", SESSION_SCOPE, &[&scope, &limit])
+            .await?;
+        let sessions = rows
+            .iter()
+            .map(|row| session(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        reply(out, &json!({ "sessions": sessions }))
+    }
+
+    async fn show(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let rows = self.query("nanocloud_session", SESSION_ONE, &[id]).await?;
+        let row = rows.first().ok_or(Fault::Missing)?;
+        reply(out, &session(row)?)
+    }
+
+    async fn prompt(&self, id: &str, request: &Request<'_>, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let parsed = parsed(request.body)?;
+        let prompt = parsed
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !prompt.is_empty())
+            .ok_or(Fault::Bad("prompt"))?;
+        let rows = self
+            .query("nanocloud_session_prompt", PROMPT, &[id, prompt, "api"])
+            .await?;
+        let turn = rows
+            .first()
+            .map(|row| number(row, 0))
+            .transpose()?
+            .ok_or(Fault::Missing)?;
+        reply(out, &json!({ "id": id, "turn": turn }))
+    }
+
+    async fn cancel(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let rows = self
+            .query("nanocloud_session_cancel", CANCEL, &[id])
+            .await?;
+        let turns = rows
+            .iter()
+            .map(|row| number(row, 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        reply(out, &json!({ "id": id, "cancelled": turns }))
+    }
+
+    async fn events(&self, id: &str, query: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let after: u64 = parameter(query, "after")
+            .map(|after| after.parse().map_err(|_| Fault::Bad("after")))
+            .transpose()?
+            .unwrap_or(0);
+        let wait_ms: u64 = parameter(query, "wait_ms")
+            .map(|wait| wait.parse().map_err(|_| Fault::Bad("wait_ms")))
+            .transpose()?
+            .unwrap_or(0);
+        if wait_ms > self.settings.wait_ms_max {
+            return Err(Fault::Bad("wait_ms"));
+        }
+        let (after_text, limit) = (after.to_string(), self.settings.page_rows.to_string());
+        let started = Instant::now();
+        let rows = loop {
+            let rows = self
+                .query(
+                    "nanocloud_session_events",
+                    EVENTS,
+                    &[id, &after_text, &limit],
+                )
+                .await?;
+            if !rows.is_empty() || started.elapsed() >= Duration::from_millis(wait_ms) {
+                break rows;
+            }
+            sessions::wait(self.settings.tick_ms.min(wait_ms)).await;
+        };
+        out.clear();
+        let room = out.capacity();
+        let mut used = PAGE_SYNTAX_BYTES;
+        let mut next = after;
+        let mut page = String::from("{\"events\":[");
+        for row in &rows {
+            let (seq, at, turn, kind, data) = (
+                number(row, 0)?,
+                number(row, 1)?,
+                number(row, 2)?,
+                cell(row, 3)?,
+                cell(row, 4)?,
+            );
+            let fits = used + EVENT_SYNTAX_BYTES + kind.len() + data.len() <= room;
+            if !fits && next != after {
+                break;
+            }
+            let omitted = format!("{{\"omitted_bytes\":{}}}", data.len());
+            let data = if fits { data } else { omitted.as_str() };
+            if next != after {
+                page.push(',');
+            }
+            let entry = format!(
+                "{{\"seq\":{seq},\"at_ms\":{at},\"turn\":{turn},\"kind\":{},\"data\":{data}}}",
+                Value::from(kind)
+            );
+            used += entry.len() + 1;
+            page.push_str(&entry);
+            next = seq;
+        }
+        page.push_str("],\"next\":");
+        page.push_str(&next.to_string());
+        page.push('}');
+        out.text(&page).map_err(|_| Fault::Large)?;
+        Ok(200)
+    }
+
+    async fn automate(
+        &self,
+        host: &dyn Host,
+        request: &Request<'_>,
+        out: &mut Out,
+    ) -> Result<u16, Fault> {
+        let parsed = parsed(request.body)?;
+        let (scope, harness, model) = selection(host, &parsed)?;
+        let prompt = parsed
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|prompt| !prompt.is_empty())
+            .ok_or(Fault::Bad("prompt"))?;
+        let cron = parsed
+            .get("cron")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let next = if cron.is_empty() {
+            String::new()
+        } else {
+            let schedule = Cron::parse(cron).ok_or(Fault::Bad("cron"))?;
+            schedule
+                .after(now_ms())
+                .ok_or(Fault::Bad("cron"))?
+                .to_string()
+        };
+        let part = host.partition(&scope).to_string();
+        let rows = self
+            .query(
+                "nanocloud_automation_new",
+                AUTOMATION_NEW,
+                &[&scope, &part, &harness, &model, prompt, cron, &next],
+            )
+            .await?;
+        let row = rows.first().ok_or(Fault::Store)?;
+        reply(
+            out,
+            &json!({
+                "id": cell(row, 0)?,
+                "session": cell(row, 1)?,
+                "hook": cell(row, 2)?,
+                "cron": cron,
+                "next_ms": next.parse::<u64>().ok(),
+            }),
+        )
+    }
+
+    async fn automations(&self, query: &str, out: &mut Out) -> Result<u16, Fault> {
+        let scope = parameter(query, "scope").ok_or(Fault::Bad("scope"))?;
+        let limit = self.settings.page_rows.to_string();
+        let rows = self
+            .query("nanocloud_automations", AUTOMATIONS, &[&scope, &limit])
+            .await?;
+        let listed = rows
+            .iter()
+            .map(|row| {
+                Ok(json!({
+                    "id": cell(row, 0)?,
+                    "session": cell(row, 1)?,
+                    "prompt": cell(row, 2)?,
+                    "cron": cell(row, 3)?,
+                    "next_ms": cell(row, 4)?.parse::<u64>().ok(),
+                    "hook": cell(row, 5)?,
+                }))
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
+        reply(out, &json!({ "automations": listed }))
+    }
+
+    async fn delete(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let rows = self
+            .query("nanocloud_automation_delete", AUTOMATION_DELETE, &[id])
+            .await?;
+        if rows.is_empty() {
+            return Err(Fault::Missing);
+        }
+        reply(out, &json!({ "id": id, "deleted": true }))
+    }
+
+    async fn fire(
+        &self,
+        statement: &'static str,
+        key: &str,
+        request: &Request<'_>,
+        origin: &str,
+        out: &mut Out,
+    ) -> Result<u16, Fault> {
+        identifier(key)?;
+        let extra = if request.body.is_empty() {
+            String::new()
+        } else {
+            let text = std::str::from_utf8(request.body).map_err(|_| Fault::Bad("body"))?;
+            format!("\n\n{text}")
+        };
+        let rows = self
+            .query(
+                "nanocloud_automation_run",
+                statement,
+                &[key, &extra, origin],
+            )
+            .await?;
+        let row = rows.first().ok_or(Fault::Missing)?;
+        reply(
+            out,
+            &json!({ "session": cell(row, 0)?, "turn": number(row, 1)? }),
+        )
+    }
+
+    async fn query(
+        &self,
+        name: &'static str,
+        statement: &'static str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, Fault> {
+        one(&*self.sql, name, statement, params)
+            .await
+            .map_err(|error| {
+                eprintln!("nanocloud: platform {name}: {error}");
+                Fault::Store
+            })
+    }
+
+    async fn due(&self, holding: &[(u32, u64)]) -> Result<(), StoreError> {
+        if holding.is_empty() {
+            return Ok(());
+        }
+        let parts = holding
+            .iter()
+            .map(|(part, _)| part.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let limit = self.settings.fires_max.to_string();
+        let rows = one(
+            &*self.sql,
+            "nanocloud_automation_due",
+            DUE,
+            &[&parts, &limit],
+        )
+        .await?;
+        for row in rows {
+            let (id, cron, due, now) = (
+                cell(&row, 0)?,
+                cell(&row, 1)?,
+                cell(&row, 2)?,
+                number(&row, 3)?,
+            );
+            let Some(next) = Cron::parse(cron).and_then(|cron| cron.after(now)) else {
+                eprintln!("nanocloud: automation {id} has an unusable cron {cron:?}");
+                continue;
+            };
+            let next = next.to_string();
+            let fired = one(
+                &*self.sql,
+                "nanocloud_automation_fire",
+                FIRE,
+                &[id, due, &next],
+            )
+            .await?;
+            if let Some(row) = fired.first() {
+                eprintln!(
+                    "nanocloud: automation {id} fired turn {} of session {}, next at {next}",
+                    cell(row, 1)?,
+                    cell(row, 0)?
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Fault {
+    Bad(&'static str),
+    Missing,
+    Store,
+    Large,
+}
+
+impl From<StoreError> for Fault {
+    fn from(_: StoreError) -> Self {
+        Self::Store
+    }
+}
+
+fn answer(fault: Fault, out: &mut Out) -> u16 {
+    out.clear();
+    let (status, kind) = match fault {
+        Fault::Bad(field) => (400, field),
+        Fault::Missing => (404, "not_found"),
+        Fault::Store => (503, "store"),
+        Fault::Large => (507, "response_bytes"),
+    };
+    if body::error(kind, out).is_err() {
+        panic!("an error answer fits every output buffer");
+    }
+    status
+}
+
+fn reply(out: &mut Out, value: &Value) -> Result<u16, Fault> {
+    out.clear();
+    out.text(&value.to_string()).map_err(|_| Fault::Large)?;
+    Ok(200)
+}
+
+fn parsed(bytes: &[u8]) -> Result<Value, Fault> {
+    serde_json::from_slice(bytes).map_err(|_| Fault::Bad("body"))
+}
+
+fn selection(host: &dyn Host, parsed: &Value) -> Result<(String, String, String), Fault> {
+    let scope = parsed
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|scope| host.scope_valid(scope))
+        .ok_or(Fault::Bad("scope"))?;
+    let harness = parsed
+        .get("harness")
+        .and_then(Value::as_str)
+        .unwrap_or("claude");
+    let family = HarnessFamily::from_str(harness).map_err(|_| Fault::Bad("harness"))?;
+    if !HarnessFamily::builtin().contains(&family) {
+        return Err(Fault::Bad("harness"));
+    }
+    let model = match parsed.get("model").and_then(Value::as_str) {
+        Some(model) => model.to_owned(),
+        None => family
+            .models()
+            .next()
+            .ok_or(Fault::Bad("model"))?
+            .model
+            .to_string(),
+    };
+    ModelSelection::new(family, model.clone())
+        .validate()
+        .map_err(|_| Fault::Bad("model"))?;
+    Ok((scope.to_owned(), harness.to_owned(), model))
+}
+
+fn identifier(id: &str) -> Result<(), Fault> {
+    if id.is_empty()
+        || id.len() > ID_BYTES_MAX
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(Fault::Bad("id"));
+    }
+    Ok(())
+}
+
+fn parameter(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| decode(value))
+    })
+}
+
+fn decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match (byte, hex) {
+            (b'%', Some(value)) => {
+                decoded.push(value);
+                at += 3;
+            }
+            (b'+', _) => {
+                decoded.push(b' ');
+                at += 1;
+            }
+            _ => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn session(row: &[Option<String>]) -> Result<Value, Fault> {
+    let state = match cell(row, 9)? {
+        "started" => "running",
+        other => other,
+    };
+    Ok(json!({
+        "id": cell(row, 0)?,
+        "scope": cell(row, 1)?,
+        "harness": cell(row, 2)?,
+        "model": cell(row, 3)?,
+        "created_ms": number(row, 4)?,
+        "epoch": number(row, 5)?,
+        "node": cell(row, 6)?,
+        "turns": number(row, 7)?,
+        "events": number(row, 8)?,
+        "state": state,
+    }))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+struct Cron {
+    minutes: u64,
+    hours: u64,
+    days: u64,
+    months: u64,
+    weekdays: u64,
+    days_any: bool,
+    weekdays_any: bool,
+}
+
+fn field(text: &str, low: u64, high: u64) -> Option<(u64, bool)> {
+    let mut set = 0u64;
+    for item in text.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((range, step)) => (range, step.parse::<u64>().ok().filter(|step| *step > 0)?),
+            None => (item, 1),
+        };
+        let (start, end) = if range == "*" {
+            (low, high)
+        } else if let Some((start, end)) = range.split_once('-') {
+            (start.parse().ok()?, end.parse().ok()?)
+        } else {
+            let single = range.parse().ok()?;
+            (single, if item.contains('/') { high } else { single })
+        };
+        if start < low || end > high || start > end {
+            return None;
+        }
+        let mut value = start;
+        while value <= end {
+            set |= 1 << value;
+            value += step;
+        }
+    }
+    Some((set, text == "*"))
+}
+
+const fn civil(days: u64) -> (u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (month, day)
+}
+
+impl Cron {
+    fn parse(text: &str) -> Option<Self> {
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let [minutes, hours, days, months, weekdays] = fields.as_slice() else {
+            return None;
+        };
+        let (weekdays, weekdays_any) = field(weekdays, 0, 7)?;
+        let weekdays = if weekdays & (1 << 7) == 0 {
+            weekdays
+        } else {
+            (weekdays | 1) & 0x7f
+        };
+        let (days, days_any) = field(days, 1, 31)?;
+        Some(Self {
+            minutes: field(minutes, 0, 59)?.0,
+            hours: field(hours, 0, 23)?.0,
+            days,
+            months: field(months, 1, 12)?.0,
+            weekdays,
+            days_any,
+            weekdays_any,
+        })
+    }
+
+    const fn day(&self, days: u64) -> bool {
+        let (month, day) = civil(days);
+        let weekday = (days + 4) % 7;
+        let by_day = self.days & (1 << day) != 0;
+        let by_weekday = self.weekdays & (1 << weekday) != 0;
+        let matched = if !self.days_any && !self.weekdays_any {
+            by_day || by_weekday
+        } else {
+            by_day && by_weekday
+        };
+        self.months & (1 << month) != 0 && matched
+    }
+
+    fn after(&self, now_ms: u64) -> Option<u64> {
+        let first = now_ms / MINUTE_MS + 1;
+        let today = first / DAY_MINUTES;
+        let mut minute = first % DAY_MINUTES;
+        for days in today..today + CRON_DAYS_MAX {
+            if self.day(days) {
+                while minute < DAY_MINUTES {
+                    if self.hours & (1 << (minute / 60)) != 0
+                        && self.minutes & (1 << (minute % 60)) != 0
+                    {
+                        return Some((days * DAY_MINUTES + minute) * MINUTE_MS);
+                    }
+                    minute += 1;
+                }
+            }
+            minute = 0;
+        }
+        None
+    }
+}
+
+impl sessions::Platform for Engine {
+    fn sql(&self) -> &dyn Sql {
+        &*self.sql
+    }
+
+    fn tick_ms(&self) -> u64 {
+        self.settings.tick_ms
+    }
+
+    fn rest_ms(&self) -> u64 {
+        self.settings.rest_ms
+    }
+
+    fn drivers_max(&self) -> usize {
+        self.settings.drivers_max
+    }
+
+    fn route<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        request: &'a Request<'a>,
+        out: &'a mut Out,
+    ) -> Boxed<'a, Option<u16>> {
+        Box::pin(async move {
+            match self.api(host, request, out).await? {
+                Ok(status) => Some(status),
+                Err(fault) => Some(answer(fault, out)),
+            }
+        })
+    }
+
+    fn drive(
+        self: Arc<Self>,
+        host: Arc<dyn Host>,
+        claimed: Claimed,
+    ) -> Boxed<'static, Result<(), String>> {
+        Box::pin(self.driving(host, claimed))
+    }
+
+    fn automate<'a>(&'a self, holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>> {
+        Box::pin(self.due(holding))
+    }
+}

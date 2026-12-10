@@ -38,6 +38,15 @@ pub struct Member {
     pub presence: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Driven {
+    pub part: u32,
+    pub epoch: u64,
+    pub holder: Option<Node>,
+    pub events: u64,
+    pub since_ms: u64,
+}
+
 #[derive(Default)]
 pub struct State {
     pub faults: Faults,
@@ -48,6 +57,7 @@ pub struct State {
     pub executions: Vec<Execution>,
     pub commits: Vec<Committed>,
     pub claims: BTreeMap<(u32, u64), Node>,
+    pub driven: BTreeMap<String, Driven>,
     pub violations: Vec<String>,
 }
 
