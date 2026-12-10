@@ -69,6 +69,8 @@ curl -s -XPOST localhost:8081/scope/demo/run -d '{"k":"r1","v":"echo hi > f; cat
 target/release/nanocloud drive $DATABASE_URL replicas=127.0.0.1:8081,127.0.0.1:8082,127.0.0.1:8083 parts=32 seconds=20 adversarial=8 kill=http@8 victim=127.0.0.1:8083
 ```
 
+`nanocloud drive` prints a JSON report and exits non-zero when an acknowledged write is missing, mismatched, duplicated or leaves a gap in its scope's log (`acknowledged writes broken`), or when more than `unreadable_max` (default 0) acknowledged scopes could not be read back within `retry_ms` (`verification incomplete`; their writes count as `unverified_acks`, never as broken). A replica answering 503 `connections_full` refused the connection before reading the request, so drive retries it on the next replica within `retry_ms`.
+
 Kubernetes:
 
 ```sh

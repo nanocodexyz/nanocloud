@@ -23,13 +23,15 @@ use crate::{
 
 const LOCKS: &str = "SELECT CAST((SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock') AS TEXT), CAST((SELECT count(*) FROM pg_locks WHERE NOT granted) AS TEXT)";
 const WAITING: &str = "SELECT left(query, 160), CAST(count(*) AS TEXT) FROM pg_stat_activity WHERE wait_event_type = 'Lock' GROUP BY 1";
-const RETRYABLE: [&str; 6] = [
+const CONNECTIONS_FULL: &str = "connections_full";
+const RETRYABLE: [&str; 7] = [
     "unowned",
     "unreachable",
     "not_owner",
     "draining",
     "lost",
     "busy",
+    CONNECTIONS_FULL,
 ];
 const KEYS: u64 = 8;
 const DRIVE_BUFFER_BYTES: usize = 1 << 20;
@@ -110,6 +112,7 @@ struct Plan {
     adversarial_seed: u64,
     adversarial_bound: Duration,
     adversarial_kinds: Vec<&'static str>,
+    unreadable_max: u64,
     event: Option<Event>,
 }
 
@@ -260,6 +263,7 @@ fn planned(options: &Options) -> Result<Plan, String> {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         },
+        unreadable_max: options.number("unreadable_max", 0)?,
         event,
     })
 }
@@ -334,6 +338,7 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
                 .map(|replica| get(replica, "/admin/held", plan.retry)),
         )
         .await;
+        let unanswered: Vec<String> = answering.iter().filter_map(|answer| answer.as_ref().err().cloned()).collect();
         let alive: Vec<String> = plan
             .replicas
             .iter()
@@ -343,15 +348,30 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
             })
             .map(|(replica, _)| replica.clone())
             .collect();
+        if alive.is_empty() {
+            return Err(format!("verification impossible: no replica answered after the run: {}", unanswered.join("; ")));
+        }
         tally.adversarial = adversarial;
         let verified = verify(&plan, &tally.acks, &alive).await;
         let stats = stats(&alive, plan.retry).await;
         println!("{}", report(&plan, &tally, elapsed, &sampled, happened.as_ref(), &verified, &stats));
-        let broken = verified.missing + verified.mismatched + verified.duplicates + verified.gaps + verified.unreadable;
+        if verified.unreadable > 0 {
+            eprintln!(
+                "unreadable: {} of {} acknowledged scopes could not be read back within retry_ms, leaving {} acknowledged writes unverified (unreadable_max={})",
+                verified.unreadable, verified.scopes, verified.unverified, plan.unreadable_max
+            );
+        }
+        let broken = verified.missing + verified.mismatched + verified.duplicates + verified.gaps;
         if broken > 0 {
             return Err(format!(
-                "acknowledged writes broken: missing={} mismatched={} duplicates={} gaps={} unreadable_scopes={}",
-                verified.missing, verified.mismatched, verified.duplicates, verified.gaps, verified.unreadable
+                "acknowledged writes broken: missing={} mismatched={} duplicates={} gaps={}",
+                verified.missing, verified.mismatched, verified.duplicates, verified.gaps
+            ));
+        }
+        if verified.unreadable > plan.unreadable_max {
+            return Err(format!(
+                "verification incomplete: unreadable_scopes={} over unreadable_max={} (unverified_acks={})",
+                verified.unreadable, plan.unreadable_max, verified.unverified
             ));
         }
         if plan.writes > 0 && verified.acked == 0 {
@@ -639,7 +659,14 @@ async fn attempt(
     loop {
         let refused = match call(conn, plan, target, method, path, body).await {
             Ok(response) if response.status == 200 => return Ok(response),
-            Ok(response) => kind_of(&response),
+            Ok(response) => {
+                let kind = kind_of(&response);
+                if kind == CONNECTIONS_FULL {
+                    *conn = None;
+                    *target = (*target + 1) % plan.replicas.len();
+                }
+                kind
+            }
             Err(kind) if kind == "connect" => kind,
             Err(kind) => return Err(kind),
         };
@@ -836,6 +863,7 @@ struct Verified {
     gaps: u64,
     duplicates: u64,
     unreadable: u64,
+    unverified: u64,
 }
 
 impl Verified {
@@ -845,6 +873,7 @@ impl Verified {
         self.mismatched += other.mismatched;
         self.gaps += other.gaps;
         self.unreadable += other.unreadable;
+        self.unverified += other.unverified;
     }
 }
 
@@ -897,6 +926,7 @@ async fn check(plan: &Plan, alive: &[String], lane: usize, scopes: &[(u64, Vec<A
         adversarial_seed: plan.adversarial_seed,
         adversarial_bound: plan.adversarial_bound,
         adversarial_kinds: Vec::new(),
+        unreadable_max: plan.unreadable_max,
         event: None,
     };
     let (mut conn, mut target, mut tally) = (None, lane % alive.len().max(1), Tally::default());
@@ -937,6 +967,7 @@ async fn check(plan: &Plan, alive: &[String], lane: usize, scopes: &[(u64, Vec<A
         };
         if !readable {
             verified.unreadable += 1;
+            verified.unverified += acks.len() as u64;
             continue;
         }
         verified.gaps += rows
@@ -1072,6 +1103,7 @@ fn report(
         "acked_duplicates": verified.duplicates,
         "log_gaps": verified.gaps,
         "unreadable_scopes": verified.unreadable,
+        "unverified_acks": verified.unverified,
         "samples": sampled.samples,
         "samples_failed": sampled.failed,
         "lock_wait_sampled": sampled.lock_waits,
