@@ -639,25 +639,16 @@ impl Hands {
                     address
                 }
             };
-            match self.call(&pods.pool, &address, script, budget).await {
-                Ok(ran) => return Ok(ran),
-                Err(HandError::Call) if attempt == 0 => claim.opened = None,
-                Err(error) => return Err(error),
+            match Conn::connect(&address, &pods.pool).await {
+                Ok(mut conn) => return self.call(&mut conn, script, budget).await,
+                Err(_) if attempt == 0 => claim.opened = None,
+                Err(_) => return Err(HandError::Call),
             }
         }
         Err(HandError::Call)
     }
 
-    async fn call(
-        &self,
-        pool: &Arc<Pool>,
-        address: &str,
-        script: &str,
-        budget: usize,
-    ) -> Result<Ran, HandError> {
-        let mut conn = Conn::connect(address, pool)
-            .await
-            .map_err(|_| HandError::Call)?;
+    async fn call(&self, conn: &mut Conn, script: &str, budget: usize) -> Result<Ran, HandError> {
         let path = format!("/run?budget={budget}");
         let bound = Duration::from_millis(self.settings.run_ms + CALL_SLACK_MS);
         let response = timeout(
