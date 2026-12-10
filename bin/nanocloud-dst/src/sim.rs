@@ -307,7 +307,13 @@ async fn runner(index: usize) {
         let id = format!("q{index}-{count}");
         loop {
             let op = perform(&scope, Kind::Run { id: id.clone() }, any_server(&config)).await;
-            if matches!(op.answer, Ok((200, _))) || context.stop.get() {
+            if matches!(op.answer, Ok((200, _))) {
+                if rt::chance(300) {
+                    perform(&scope, Kind::Run { id: id.clone() }, any_server(&config)).await;
+                }
+                break;
+            }
+            if context.stop.get() {
                 break;
             }
             rt::sleep_ms(rt::range(50, 500)).await;

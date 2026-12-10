@@ -782,7 +782,7 @@ async fn run(
         .filter(|record| record.id == id)
     {
         Counters::bump(&shared.counters.runs_replayed);
-        return written(body::run_answer(&record, None, out));
+        return written(body::run_answer(&record, fold.run_seq, true, out));
     }
     let (mut claim, retired) = shared
         .hands
@@ -835,7 +835,7 @@ async fn run(
         exit: ran.exit,
         output: &ran.output,
     };
-    written(body::run_answer(&record, Some(seq), out))
+    written(body::run_answer(&record, seq, false, out))
 }
 
 async fn reap(shared: Arc<Shared>) {

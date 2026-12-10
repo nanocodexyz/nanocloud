@@ -298,6 +298,7 @@ pub fn audit(
             }
             records.push((id, *seq, row.value.clone()));
         }
+        let mut first: BTreeMap<&str, (String, Option<u64>, &str)> = BTreeMap::new();
         for op in ops.iter().filter(|op| op.scope == scope) {
             let (Kind::Run { id }, Ok((200, body))) = (&op.kind, &op.answer) else {
                 continue;
@@ -317,14 +318,34 @@ pub fn audit(
             );
             let answered_seq = value.get("seq").and_then(Value::as_u64);
             let matches = records.iter().any(|(recorded, seq, record)| {
-                recorded == id
-                    && *record == answered
-                    && answered_seq.is_none_or(|answered| answered == *seq)
+                recorded == id && *record == answered && answered_seq == Some(*seq)
             });
             if !matches {
                 fail(format!(
                     "I7 run: {scope} answered {body} for {id} but the log records no such run"
                 ));
+            }
+            let replayed = value.get("replayed").and_then(Value::as_bool) == Some(true);
+            let recorded_once = records
+                .iter()
+                .filter(|(recorded, ..)| recorded == id)
+                .count()
+                == 1;
+            match first.get(id.as_str()) {
+                Some((earlier, earlier_seq, earlier_body))
+                    if replayed
+                        && recorded_once
+                        && (*earlier != answered || *earlier_seq != answered_seq) =>
+                {
+                    fail(format!(
+                        "I7 replay: {scope} answered {body} for {id} via n{} after first answering {earlier_body}",
+                        op.node
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    first.insert(id, (answered, answered_seq, body));
+                }
             }
         }
         for (position, (id, seq, _)) in records.iter().enumerate() {

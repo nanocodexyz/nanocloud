@@ -190,6 +190,7 @@ pub fn scope_valid(scope: &str, limits: &Limits) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Fold {
     pub head: u64,
+    pub run_seq: u64,
     pub values: BTreeMap<Box<str>, Box<str>>,
 }
 
@@ -211,6 +212,9 @@ impl Fold {
             None => {
                 self.values.insert(parsed.key.into(), parsed.value.into());
             }
+        }
+        if parsed.key == RUN_KEY {
+            self.run_seq = seq;
         }
         self.head = seq;
         Ok(())
@@ -382,7 +386,12 @@ pub fn run_record(value: &str) -> Option<RunRecord<'_>> {
     })
 }
 
-pub fn run_answer(record: &RunRecord<'_>, seq: Option<u64>, out: &mut Out) -> Result<(), Overflow> {
+pub fn run_answer(
+    record: &RunRecord<'_>,
+    seq: u64,
+    replayed: bool,
+    out: &mut Out,
+) -> Result<(), Overflow> {
     out.text("{\"run\":\"")?;
     out.text(record.id)?;
     out.text("\",\"exit\":")?;
@@ -393,11 +402,8 @@ pub fn run_answer(record: &RunRecord<'_>, seq: Option<u64>, out: &mut Out) -> Re
     out.text(",\"output\":\"")?;
     out.text(record.output)?;
     out.text("\",\"seq\":")?;
-    match seq {
-        Some(seq) => out.number(seq)?,
-        None => out.text("null")?,
-    }
+    out.number(seq)?;
     out.text(",\"replayed\":")?;
-    out.text(if seq.is_none() { "true" } else { "false" })?;
+    out.text(if replayed { "true" } else { "false" })?;
     out.text("}")
 }
