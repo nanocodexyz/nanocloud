@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/nf-builds/nanocloud}"
-SIM="$CARGO_TARGET_DIR/release/nanocloud-sim"
+DST="$CARGO_TARGET_DIR/release/nanocloud-dst"
 export CARGO_TARGET_DIR SHIPPY_REMOTE_BUILD=0
 
 fail() { echo "tidy: FAIL: $*" >&2; exit 1; }
@@ -15,7 +15,7 @@ registry_count=$(grep -c 'registry+' Cargo.lock 2>/dev/null || true)
 [ "$registry_count" -eq 0 ] || fail "Cargo.lock has $registry_count registry+ sources (must be 0)"
 pass "Cargo.lock has 0 registry+ sources"
 
-for f in crates/nanocloud/src/*.rs crates/nanocloud-sim/src/*.rs; do
+for f in crates/nanocloud/src/*.rs bin/nanocloud-dst/src/*.rs; do
     [ -f "$f" ] || continue
 
     count=$(grep -cE '^[[:space:]]*//' "$f" 2>/dev/null || true)
@@ -44,18 +44,7 @@ pass "cargo clippy --locked --release --all-targets -- -D warnings"
 cargo build --locked --release || fail "cargo build --locked --release failed"
 pass "cargo build --locked --release"
 
-if [ -x "$SIM" ]; then
-    "$SIM" || fail "nanocloud-sim normal run failed"
-    pass "nanocloud-sim normal run (2000 seeds x 128 steps)"
-
-    for canary in gap_accepted rows_counted body_oversized alloc_hot; do
-        if "$SIM" --canary "$canary" 2>/dev/null; then
-            fail "canary $canary did not panic (exit 0 is wrong)"
-        fi
-        pass "canary $canary caught (exit non-zero)"
-    done
-else
-    echo "tidy: skip sim canaries (binary not found at $SIM; run cargo build first)"
-fi
+NANOCLOUD_DST="$DST" bin/nanocloud-dst/sweep.sh 0 10000 || fail "nanocloud-dst sweep failed"
+pass "nanocloud-dst sweep (seeds 0..10000)"
 
 echo "tidy: all checks passed"

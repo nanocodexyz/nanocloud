@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bin/nanocloud-dst", "crates/nanocloud", "crates/nanocloud-sim"]
+members = ["bin/nanocloud-dst", "crates/nanocloud"]
 
 [workspace.package]
 version = "0.1.0"
