@@ -495,7 +495,7 @@ async fn connection(shared: Arc<Shared>, conn: Conn) {
         Counters::bump(&shared.counters.requests);
         let (request, out) = conn.split(&frame);
         let status = route(&shared, &request, out).await;
-        if conn.respond(status).await.is_err() {
+        if conn.respond(status, frame.close()).await.is_err() || frame.close() {
             return;
         }
     }

@@ -34,6 +34,7 @@ use crate::{
 };
 
 pub const WORK: &str = "/work";
+const TMP: &str = "/tmp";
 pub const HAND_PORT_DEFAULT: u16 = 8090;
 pub const EXIT_TIMEOUT: i64 = 124;
 const EXIT_REFUSED: i64 = 125;
@@ -280,10 +281,13 @@ fn exit_of(ended: &Ended, timed_out: bool) -> i64 {
 
 async fn open_files(store: Arc<dyn Store>, key: String, caps: Caps) -> io::Result<WorkspaceFs> {
     let files = WorkspaceFs::open(store, key, caps, Rc::new(Platform)).await?;
-    match files.mkdir(WORK.as_bytes(), DIRECTORY).get().await {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
-        _ => Ok(files),
+    for directory in [WORK, TMP] {
+        match files.mkdir(directory.as_bytes(), DIRECTORY).get().await {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
     }
+    Ok(files)
 }
 
 fn workspace_key(scope: &str) -> String {

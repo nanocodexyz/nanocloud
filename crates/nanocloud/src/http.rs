@@ -36,6 +36,7 @@ impl Method {
 pub struct Frame {
     method: Method,
     forwarded: bool,
+    close: bool,
     path: Range<usize>,
     body: Range<usize>,
 }
@@ -273,6 +274,12 @@ const fn reason(status: u16) -> &'static str {
     }
 }
 
+impl Frame {
+    pub const fn close(&self) -> bool {
+        self.close
+    }
+}
+
 impl Conn {
     pub fn new(stream: TcpStream, pool: &Arc<Pool>) -> io::Result<Self> {
         let buffers = pool.take().ok_or_else(|| exhausted("connection buffers"))?;
@@ -336,7 +343,7 @@ impl Conn {
         Ok(read)
     }
 
-    async fn message(&mut self) -> io::Result<Option<(Range<usize>, bool, Range<usize>)>> {
+    async fn message(&mut self) -> io::Result<Option<(Range<usize>, bool, bool, Range<usize>)>> {
         self.compact();
         let end = loop {
             if let Some(end) = head_end(&self.input[..self.filled]) {
@@ -355,7 +362,7 @@ impl Conn {
         let head =
             std::str::from_utf8(&self.input[..end]).map_err(|_| invalid("head is not UTF-8"))?;
         let line_end = head.find("\r\n").unwrap_or(head.len());
-        let (mut length, mut forwarded) = (0usize, false);
+        let (mut length, mut forwarded, mut close) = (0usize, false, false);
         for line in head[line_end..]
             .split("\r\n")
             .filter(|line| !line.is_empty())
@@ -368,6 +375,10 @@ impl Conn {
                 length = value.parse().map_err(|_| invalid("bad content-length"))?;
             } else if name.eq_ignore_ascii_case(FORWARDED) {
                 forwarded = value == "1";
+            } else if name.eq_ignore_ascii_case("connection") {
+                close = value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"));
             }
         }
         let body = end + HEAD_END.len();
@@ -383,11 +394,11 @@ impl Conn {
             }
         }
         self.consumed = total;
-        Ok(Some((0..line_end, forwarded, body..total)))
+        Ok(Some((0..line_end, forwarded, close, body..total)))
     }
 
     pub async fn frame(&mut self) -> io::Result<Option<Frame>> {
-        let Some((line, forwarded, body)) = self.message().await? else {
+        let Some((line, forwarded, close, body)) = self.message().await? else {
             return Ok(None);
         };
         let text =
@@ -405,6 +416,7 @@ impl Conn {
         Ok(Some(Frame {
             method,
             forwarded,
+            close,
             path: path_start..path_start + path_length,
             body,
         }))
@@ -425,7 +437,7 @@ impl Conn {
         (request, &mut self.output)
     }
 
-    pub async fn respond(&mut self, status: u16) -> io::Result<()> {
+    pub async fn respond(&mut self, status: u16, close: bool) -> io::Result<()> {
         let mut status_digits = [0; DIGITS_U64];
         let mut length = [0; DIGITS_U64];
         let length = digits(self.output.body().len() as u64, &mut length);
@@ -434,6 +446,7 @@ impl Conn {
             digits(u64::from(status), &mut status_digits),
             b" ",
             reason(status).as_bytes(),
+            if close { b"\r\nconnection: close" } else { b"" },
             b"\r\ncontent-type: application/json\r\ncontent-length: ",
             length,
             HEAD_END,
@@ -470,7 +483,7 @@ impl Conn {
         }
         let range = RESPONSE_HEAD_BYTES_MAX..self.output.length;
         self.stream.write_all(&self.output.bytes[range]).await?;
-        let Some((line, _, body)) = self.message().await? else {
+        let Some((line, _, _, body)) = self.message().await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
         if self.filled != self.consumed {

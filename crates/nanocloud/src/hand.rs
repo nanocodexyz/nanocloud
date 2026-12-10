@@ -91,7 +91,7 @@ async fn connection(settings: Arc<Settings>, mut conn: Conn) {
     while let Ok(Ok(Some(frame))) = timeout(idle, conn.frame()).await {
         let (request, out) = conn.split(&frame);
         let status = route(&settings, &request, out).await;
-        if conn.respond(status).await.is_err() {
+        if conn.respond(status, frame.close()).await.is_err() || frame.close() {
             return;
         }
     }
