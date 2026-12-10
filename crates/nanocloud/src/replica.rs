@@ -922,7 +922,10 @@ async fn send(
                 Counters::bump(&shared.counters.forwards_refused);
                 return Err(Refusal::Busy);
             }
-            Err(_) => return Err(Refusal::Unreachable),
+            Err(_) => {
+                wake(shared);
+                return Err(Refusal::Unreachable);
+            }
         },
     };
     let bound = match request.path.ends_with("/run") {
@@ -954,7 +957,10 @@ async fn send(
     Ok(status)
 }
 
-const HEARTBEAT: &str = "INSERT INTO nanocloud_member (node, seen_ms) VALUES ($1::text, CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT)) ON CONFLICT (node) DO UPDATE SET seen_ms = EXCLUDED.seen_ms";
+const PRESENCE: &str =
+    "SELECT set_config('application_name', 'nanocloud ' || md5($1::text), false)";
+const HEARTBEAT: &str = "INSERT INTO nanocloud_member (node, seen_ms, presence) VALUES ($1::text, CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT), current_setting('application_name')) ON CONFLICT (node) DO UPDATE SET seen_ms = EXCLUDED.seen_ms, presence = EXCLUDED.presence RETURNING CAST(xmax = 0 AS TEXT)";
+const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <> $1::text AND m.presence IS NOT NULL AND EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.pid = pg_backend_pid() AND s.application_name = current_setting('application_name')) AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.datname = current_database() AND a.application_name = m.presence) RETURNING m.node) UPDATE nanocode_log_fence f SET expires_ms = 0 FROM gone WHERE f.holder = gone.node RETURNING CAST(f.part AS TEXT)";
 const MEMBERS: &str = "SELECT node, CAST(seen_ms AS TEXT), CAST(CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_member";
 const LEAVE: &str = "DELETE FROM nanocloud_member WHERE node = $1::text";
 
@@ -1363,10 +1369,24 @@ fn number(cells: &[Option<String>], index: usize) -> Result<u64, StoreError> {
         .ok_or_else(|| StoreError::Backend(format!("membership row lacks number {index}")))
 }
 
-async fn heartbeat(shared: &Shared) -> Result<(u64, Vec<Member<String>>), StoreError> {
+struct Beat {
+    now: u64,
+    members: Vec<Member<String>>,
+    rejoined: bool,
+}
+
+async fn heartbeat(shared: &Shared) -> Result<Beat, StoreError> {
     let statements = [
         SqlStatement {
+            sql: PRESENCE,
+            params: vec![&*shared.me],
+        },
+        SqlStatement {
             sql: HEARTBEAT,
+            params: vec![&*shared.me],
+        },
+        SqlStatement {
+            sql: REAP,
             params: vec![&*shared.me],
         },
         SqlStatement {
@@ -1378,7 +1398,13 @@ async fn heartbeat(shared: &Shared) -> Result<(u64, Vec<Member<String>>), StoreE
         .sql
         .transaction("nanocloud_heartbeat", &statements)
         .await?;
-    let rows = answer.get(1).cloned().unwrap_or_default();
+    let rejoined = answer
+        .get(1)
+        .and_then(|rows| rows.first())
+        .and_then(|cells| cells.first())
+        .and_then(Option::as_deref)
+        == Some("true");
+    let rows = answer.get(3).cloned().unwrap_or_default();
     if rows.len() > shared.settings.members_max {
         return Err(StoreError::Backend(format!(
             "{} members over members_max {}",
@@ -1401,12 +1427,27 @@ async fn heartbeat(shared: &Shared) -> Result<(u64, Vec<Member<String>>), StoreE
     }
     let now =
         now.ok_or_else(|| StoreError::Backend("membership lacks this node's own row".to_owned()))?;
-    Ok((now, members))
+    Ok(Beat {
+        now,
+        members,
+        rejoined,
+    })
 }
 
 async fn balance(shared: &Arc<Shared>) -> Result<(), StoreError> {
-    let (now, members) = heartbeat(shared).await?;
+    let Beat {
+        now,
+        members,
+        rejoined,
+    } = heartbeat(shared).await?;
     shared.beat.set(Some(Instant::now()));
+    if rejoined {
+        for (part, _) in shared.holding() {
+            Counters::bump(&shared.counters.lost);
+            shared.log.forget(Partition(part));
+            shared.owners[part as usize].set(None);
+        }
+    }
     let live = live(&members, now, shared.settings.member_ms);
     shared.peers.update(|peers| {
         peers.retain(|address, _| live.iter().any(|node| node.as_str() == &**address))

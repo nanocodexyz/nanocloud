@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 - **Scopes** hash to a fixed number of partitions (`parts`, 32 by default, fixed at install). Each partition is leased by one replica through Postgres (`nanocode-partitions`), fenced by an epoch, so exactly one replica writes a scope at a time.
-- **Any replica** takes any request and forwards it to the partition owner over a bounded connection pool. Ownership moves on SIGTERM (drain, then leave) or on lease expiry after a crash (`lease_ms`, 4 s).
+- **Any replica** takes any request and forwards it to the partition owner over a bounded connection pool. Ownership moves on SIGTERM (drain, then leave), as soon as Postgres drops a crashed replica's membership session (each replica names its session in `application_name` and the others reap members whose session is gone, so connect directly, not through a transaction pooler), or on lease expiry when a host vanishes without closing its connections (`lease_ms`, 4 s).
 - **Writes** append to a per-scope turn log (`nanocode-turnlog` over `nanocode-store-sql`) and are acknowledged only after Postgres commits them, batched per partition.
 - **Memory** is allocated up front from named bounds: connections, queue depth, batch size, key/value bytes, hands. Nothing grows with traffic.
 
