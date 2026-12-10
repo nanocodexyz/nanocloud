@@ -856,6 +856,9 @@ async fn forward(
         match send(shared, &holder, request, out).await {
             Ok(status) if status != 409 && status != 503 => return status,
             Ok(status) => last = Ok(status),
+            Err(Refusal::Forward) if request.method == Method::Post => {
+                return Refusal::Uncertain.answer(out);
+            }
             Err(refusal) => last = Err(refusal),
         }
         shared.holders[part.0 as usize].set(None);
