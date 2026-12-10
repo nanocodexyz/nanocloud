@@ -26,7 +26,7 @@ const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
 const RUN_MS_DEFAULT: u64 = 30_000;
 const THREADS_DEFAULT: u64 = 2;
 const HAND_NICE_DEFAULT: u64 = 10;
-const SHELL_BYTES_PER_FUEL: u64 = 4;
+const SHELL_STEPS_PER_SECOND: u64 = 100_000_000;
 const FILE_LOOP_OPERATIONS_PER_SECOND: u64 = 1_045;
 const MILLIS_PER_SECOND: u64 = 1_000;
 const HANDS_MEMORY_HALVES: u64 = 2;
@@ -292,12 +292,6 @@ fn sandboxless(
             "hand_bytes={hand_bytes} (half of hands_memory={memory} over hands_max={hands_max}) holds no {PATH_BYTES}-byte path"
         ));
     }
-    let fuel = run_bytes / SHELL_BYTES_PER_FUEL;
-    if fuel == 0 {
-        return Err(format!(
-            "run_bytes={run_bytes} (half of hands_memory={memory} over hands_running={running}) gives no fuel at {SHELL_BYTES_PER_FUEL} bytes per unit"
-        ));
-    }
     let budget = |rate: u64, what: &str| {
         rate.checked_mul(run_ms)
             .map(|total| total / MILLIS_PER_SECOND)
@@ -326,11 +320,12 @@ fn sandboxless(
         path_bytes: PATH_BYTES,
     };
     let limits = nanocode_shell::Limits {
-        fuel,
+        fuel: budget(SHELL_STEPS_PER_SECOND, "fuel")?,
         output: run_bytes,
         file: hand_bytes,
         operations: budget(FILE_LOOP_OPERATIONS_PER_SECOND, "operations")?,
         depth: nanocode_shell::DEFAULT_DEPTH,
+        memory: run_bytes,
     };
     eprintln!(
         "nanocloud sandboxless hands_running={running} of cpus={cpus} hands_memory={memory} hand_bytes={hand_bytes} run_bytes={run_bytes} fuel={} operations={} hand_nice={nice}",

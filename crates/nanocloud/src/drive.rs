@@ -38,7 +38,6 @@ const LANE_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
 const ADVERSARIAL: [&str; 9] = [
     "busy", "double", "array", "yes", "fill", "recurse", "files", "pipes", "forks",
 ];
-const BOUNDED: [&str; 6] = ["busy", "yes", "fill", "recurse", "files", "pipes"];
 const FILL_SHIFT_MIN: u64 = 20;
 const FILL_SHIFTS: u64 = 7;
 const PIPE_STAGES_MIN: u64 = 2;
@@ -243,7 +242,7 @@ fn planned(options: &Options) -> Result<Plan, String> {
         adversarial_seed: options.number("adversarial_seed", 1)?,
         adversarial_bound: millis("adversarial_ms", 60_000)?,
         adversarial_kinds: match options.text("adversarial_kinds") {
-            None => BOUNDED.to_vec(),
+            None => ADVERSARIAL.to_vec(),
             Some(list) => list
                 .split(',')
                 .map(|kind| {
