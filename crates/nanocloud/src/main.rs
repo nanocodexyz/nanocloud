@@ -185,6 +185,8 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         scope_rows_max: options.number("scope_rows_max", 65_536)?,
         log_page_rows: size("log_page_rows", 64)?,
     };
+    let connections_max = size("connections_max", 256)?;
+    let forwards_max = size("forwards_max", connections_max as u64)?;
     let settings = replica::Settings {
         listen: listen.clone(),
         advertise: advertise.clone(),
@@ -201,9 +203,9 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         batch: size("batch", PART_ROWS_MAX)?,
         queue: size("queue", 4_096)?,
         folds_max: size("folds_max", 1_024)?,
-        connections_max: size("connections_max", 256)?,
-        forwards_max: size("forwards_max", 64)?,
-        forward_idle: size("forward_idle", 8)?,
+        connections_max,
+        forwards_max,
+        forward_idle: size("forward_idle", forwards_max as u64)?,
         members_max: size("members_max", 64)?,
         limits,
     };
