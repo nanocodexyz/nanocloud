@@ -14,7 +14,10 @@ use std::{
 use nanocode_bytes::Bytes;
 use nanocode_digest::Sha256;
 use nanocode_executor::{sleep, spawn, timeout};
-use nanocode_kube::{Client, HttpTransport, Resource};
+use nanocode_kube::{
+    Client, Error as KubeError, Event, HttpTransport, Resource, object_name,
+    object_resource_version,
+};
 use nanocode_shell::{
     Commands, FileDownload, FileSystem, FileUpload, HostInfo, Identity, Kind, Links, Machine,
     NoCommands, Remove, Reply, SHA256_BYTES, Stat, WholeFile, Write, Wrote,
@@ -38,8 +41,8 @@ const EXIT_CANCELLED: i64 = 130;
 const FIELD_MANAGER: &str = "nanocloud";
 const SCOPE_ANNOTATION: &str = "nanocloud.tempo.xyz/scope";
 const HAND_LABEL: &str = "nanocloud.tempo.xyz/hand";
-const POLL_MS: u64 = 500;
 pub const CALL_SLACK_MS: u64 = 5_000;
+const PROBE_RETRY_MS: u64 = 10;
 const DIRECTORY: u32 = 0o755;
 const SLICE: u32 = 4_096;
 const USER: &str = "nanocloud";
@@ -870,21 +873,23 @@ impl Hands {
         budget: usize,
     ) -> Result<Ran, HandError> {
         for attempt in 0..2 {
-            let address = match &claim.opened {
-                Some(Opened::Pod(address)) => Arc::clone(address),
+            let mut conn = match &claim.opened {
+                Some(Opened::Pod(address)) => match Conn::connect(address, &pods.pool).await {
+                    Ok(conn) => conn,
+                    Err(_) if attempt == 0 => {
+                        claim.opened = None;
+                        continue;
+                    }
+                    Err(_) => return Err(HandError::Call),
+                },
                 Some(Opened::Files(_)) => unreachable!("kata hands never open workspaces"),
                 None => {
-                    let address =
-                        start_pod(&pods.client, &pods.kata, &self.settings, &claim.scope).await?;
-                    claim.opened = Some(Opened::Pod(Arc::clone(&address)));
-                    address
+                    let (address, conn) = start_pod(pods, &self.settings, &claim.scope).await?;
+                    claim.opened = Some(Opened::Pod(address));
+                    conn
                 }
             };
-            match Conn::connect(&address, &pods.pool).await {
-                Ok(mut conn) => return self.call(&mut conn, script, budget).await,
-                Err(_) if attempt == 0 => claim.opened = None,
-                Err(_) => return Err(HandError::Call),
-            }
+            return self.call(&mut conn, script, budget).await;
         }
         Err(HandError::Call)
     }
@@ -993,15 +998,15 @@ fn manifest(kata: &Kata, settings: &Settings, scope: &str, name: &str, replicas:
     })
 }
 
-fn ready_address(pod: &Value, port: u16) -> Option<Arc<str>> {
+fn started_address(pod: &Value, port: u16) -> Option<Arc<str>> {
     let status = pod.get("status")?;
-    let ready = status
-        .get("conditions")?
+    let started = status
+        .get("containerStatuses")?
         .as_array()?
         .iter()
-        .any(|condition| condition["type"] == "Ready" && condition["status"] == "True");
+        .any(|container| container["state"].get("running").is_some());
     let ip = status.get("podIP")?.as_str()?;
-    if !ready || ip.is_empty() {
+    if !started || ip.is_empty() {
         return None;
     }
     Some(match ip.contains(':') {
@@ -1010,12 +1015,25 @@ fn ready_address(pod: &Value, port: u16) -> Option<Arc<str>> {
     })
 }
 
+async fn probe(pods: &Pods, pod: &Value) -> Option<(Arc<str>, Conn)> {
+    let address = started_address(pod, pods.kata.port)?;
+    loop {
+        if let Ok(mut conn) = Conn::connect(&address, &pods.pool).await
+            && let Ok(head) = conn.call(Method::Get, "/healthz", false, &[]).await
+            && head.status == 200
+        {
+            return Some((address, conn));
+        }
+        sleep(Duration::from_millis(PROBE_RETRY_MS)).await;
+    }
+}
+
 async fn start_pod(
-    client: &Client<HttpTransport>,
-    kata: &Kata,
+    pods: &Pods,
     settings: &Settings,
     scope: &str,
-) -> Result<Arc<str>, HandError> {
+) -> Result<(Arc<str>, Conn), HandError> {
+    let (client, kata) = (&pods.client, &pods.kata);
     let name = hand_name(scope);
     let applied = client
         .apply(
@@ -1036,11 +1054,21 @@ async fn start_pod(
     }
     let pod = format!("{name}-0");
     let deadline = Instant::now() + Duration::from_millis(kata.start_ms);
-    while Instant::now() < deadline {
-        match client.get(POD, Some(&kata.namespace), &pod).await {
+    let mut version = object_resource_version(&applied)
+        .ok_or(HandError::Kube)?
+        .to_owned();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let current = timeout(left, client.get(POD, Some(&kata.namespace), &pod))
+            .await
+            .map_err(|_| HandError::Start)?;
+        match current {
             Ok(Some(value)) => {
-                if let Some(address) = ready_address(&value, kata.port) {
-                    return Ok(address);
+                if let Some(started) = timeout(left, probe(pods, &value)).await.ok().flatten() {
+                    return Ok(started);
+                }
+                if let Some(seen) = object_resource_version(&value) {
+                    version = seen.to_owned();
                 }
             }
             Ok(None) => {}
@@ -1049,7 +1077,45 @@ async fn start_pod(
                 return Err(HandError::Kube);
             }
         }
-        sleep(Duration::from_millis(POLL_MS)).await;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(HandError::Start);
+        }
+        let seconds = u32::try_from(left.as_secs() + 1).map_err(|_| HandError::Start)?;
+        let mut watch = client
+            .watch(POD, Some(&kata.namespace), &version, seconds)
+            .await
+            .map_err(|error| {
+                eprintln!("nanocloud: hand {pod} watch: {error}");
+                HandError::Kube
+            })?;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let value = match timeout(left, watch.next()).await {
+                Err(_) => return Err(HandError::Start),
+                Ok(Ok(None) | Err(KubeError::Gone { .. })) => break,
+                Ok(Err(error)) => {
+                    eprintln!("nanocloud: hand {pod} watch: {error}");
+                    return Err(HandError::Kube);
+                }
+                Ok(Ok(Some(Event::Bookmark { resource_version }))) => {
+                    version = resource_version;
+                    continue;
+                }
+                Ok(Ok(Some(
+                    Event::Added(value) | Event::Modified(value) | Event::Deleted(value),
+                ))) => value,
+            };
+            if let Some(seen) = object_resource_version(&value) {
+                version = seen.to_owned();
+            }
+            if object_name(&value) != Some(pod.as_str()) {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(started) = timeout(left, probe(pods, &value)).await.ok().flatten() {
+                return Ok(started);
+            }
+        }
     }
-    Err(HandError::Start)
 }

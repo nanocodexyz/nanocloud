@@ -1,6 +1,6 @@
 use std::{
     ffi::c_int,
-    io::Read,
+    io::{ErrorKind, Read},
     net::Shutdown,
     os::{
         fd::OwnedFd,
@@ -11,8 +11,8 @@ use std::{
     },
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
 use nanocode_executor::{TcpListener, spawn, spawn_blocking, timeout};
@@ -23,11 +23,12 @@ use crate::{
 };
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
-const KILL_AFTER_S: &str = "1";
+const KILL_AFTER_MS: u64 = 1_000;
 const SHELL: &str = "/bin/sh";
-const TIMEOUT: &str = "timeout";
 const EXIT_SPAWN: i64 = 127;
+const EXIT_TIMEOUT: i64 = 124;
 const IDLE_MS: u64 = 60_000;
+const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
 
 unsafe extern "C" {
@@ -154,8 +155,42 @@ async fn run(settings: &Settings, script: &[u8], query: &str, out: &mut Out) -> 
     }
 }
 
-fn seconds(ms: u64) -> String {
-    format!("{}.{:03}", ms / 1_000, ms % 1_000)
+enum Deadline {
+    Running(Instant),
+    Terminated(Instant),
+    Killed,
+}
+
+impl Deadline {
+    fn left(&self) -> Option<Duration> {
+        match self {
+            Self::Running(at) | Self::Terminated(at) => {
+                Some(at.saturating_duration_since(Instant::now()))
+            }
+            Self::Killed => None,
+        }
+    }
+
+    fn escalate(&mut self, group: i32) {
+        *self = match self {
+            Self::Running(_) => {
+                unsafe { kill(group, SIGTERM) };
+                Self::Terminated(Instant::now() + Duration::from_millis(KILL_AFTER_MS))
+            }
+            Self::Terminated(_) | Self::Killed => {
+                unsafe { kill(group, SIGKILL) };
+                Self::Killed
+            }
+        };
+    }
+
+    fn exit(&self, exit: i64) -> i64 {
+        match self {
+            Self::Running(_) => exit,
+            Self::Terminated(_) => EXIT_TIMEOUT,
+            Self::Killed => -i64::from(SIGKILL),
+        }
+    }
 }
 
 fn execute(root: &PathBuf, script: &str, run_ms: u64, capture: usize) -> (i64, Vec<u8>) {
@@ -165,8 +200,9 @@ fn execute(root: &PathBuf, script: &str, run_ms: u64, capture: usize) -> (i64, V
     let (Ok(errors), Ok(closer)) = (writer.try_clone(), reader.try_clone()) else {
         return (EXIT_SPAWN, b"socketpair failed".to_vec());
     };
-    let spawned = Command::new(TIMEOUT)
-        .args(["-k", KILL_AFTER_S, &seconds(run_ms), SHELL, "-c", script])
+    let mut deadline = Deadline::Running(Instant::now() + Duration::from_millis(run_ms));
+    let spawned = Command::new(SHELL)
+        .args(["-c", script])
         .current_dir(root)
         .env("HOME", root)
         .env("PWD", root)
@@ -180,31 +216,53 @@ fn execute(root: &PathBuf, script: &str, run_ms: u64, capture: usize) -> (i64, V
         Err(error) => return (EXIT_SPAWN, error.to_string().into_bytes()),
     };
     let group = -i32::try_from(child.id()).expect("a pid fits pid_t");
+    let (exited, waited) = mpsc::sync_channel(1);
     let waiter = std::thread::spawn(move || {
-        let waited = child.wait();
+        let status = child.wait();
         unsafe { kill(group, SIGKILL) };
         drop(closer.shutdown(Shutdown::Read));
-        waited
+        let _ = exited.send(());
+        status
     });
     let mut captured = Vec::with_capacity(capture);
     let mut chunk = vec![0; READ_CHUNK_BYTES];
     loop {
+        let left = deadline.left().filter(|left| !left.is_zero());
+        if deadline.left().is_some() && left.is_none() {
+            deadline.escalate(group);
+            continue;
+        }
+        if reader.set_read_timeout(left).is_err() {
+            break;
+        }
         match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(read) => {
                 let room = capture - captured.len();
                 captured.extend_from_slice(&chunk[..read.min(room)]);
             }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                deadline.escalate(group);
+            }
+            Err(_) => break,
         }
     }
     assert!(
         captured.len() <= capture,
         "captured output stays within its budget"
     );
+    while let Some(left) = deadline.left() {
+        match waited.recv_timeout(left) {
+            Err(mpsc::RecvTimeoutError::Timeout) => deadline.escalate(group),
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     let exit = match waiter.join().expect("the run waiter does not panic") {
-        Ok(status) => status
-            .code()
-            .map_or_else(|| -i64::from(status.signal().unwrap_or(0)), i64::from),
+        Ok(status) => deadline.exit(
+            status
+                .code()
+                .map_or_else(|| -i64::from(status.signal().unwrap_or(0)), i64::from),
+        ),
         Err(_) => EXIT_SPAWN,
     };
     (exit, captured)
