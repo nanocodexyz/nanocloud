@@ -10,6 +10,7 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+nanocode-bytes = { git = "https://github.com/nanocodexyz/nanocode", rev = "07204790ef64d4f4d704f383098d07f3fd6e2a07" }
 nanocode-digest = { git = "https://github.com/nanocodexyz/nanocode", rev = "07204790ef64d4f4d704f383098d07f3fd6e2a07" }
 nanocode-durability-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "07204790ef64d4f4d704f383098d07f3fd6e2a07" }
 nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "07204790ef64d4f4d704f383098d07f3fd6e2a07" }

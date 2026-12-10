@@ -12,6 +12,7 @@ name = "nanocloud"
 path = "src/main.rs"
 
 [dependencies]
+nanocode-bytes.workspace = true
 nanocode-durability-core.workspace = true
 nanocode-executor.workspace = true
 nanocode-io.workspace = true

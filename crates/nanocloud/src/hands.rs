@@ -1,19 +1,25 @@
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     ffi::c_int,
     io,
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use nanocode_bytes::Bytes;
 use nanocode_digest::Sha256;
-use nanocode_executor::{sleep, spawn, spawn_blocking, timeout};
+use nanocode_executor::{sleep, spawn, timeout};
 use nanocode_kube::{Client, HttpTransport, Resource};
-use nanocode_shell::{Commands, FileSystem, HostInfo, Identity, Machine, NoCommands};
-use nanocode_sync::{Atom, Map, oneshot};
+use nanocode_shell::{
+    Commands, FileDownload, FileSystem, FileUpload, HostInfo, Identity, Kind, Links, Machine,
+    NoCommands, Remove, Reply, SHA256_BYTES, Stat, WholeFile, Write, Wrote,
+};
+use nanocode_sync::{Atom, Inbox, Map, Slot, oneshot};
 use nanocode_workspace::{Config, Ended, Platform, Workspace};
 use nanocode_workspace_fs::{Caps, Store, WorkspaceFs};
 use serde_json::{Value, json};
@@ -39,6 +45,7 @@ const SLICE: u32 = 4_096;
 const USER: &str = "nanocloud";
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const WORKER_THREAD: &str = "workspace";
+const CONTROL: &[u8] = b"/.nanocloud-control";
 const NICE_FAILED: c_int = -1;
 pub const NICE_MAX: i32 = 19;
 const HAND_NAME_PREFIX: &str = "nch-";
@@ -135,7 +142,7 @@ impl HandError {
 
 #[derive(Clone)]
 enum Opened {
-    Workspace(Workspace),
+    Files(usize),
     Pod(Arc<str>),
 }
 
@@ -148,9 +155,32 @@ struct Open {
 }
 
 enum Backend {
-    Sandboxless(Arc<dyn Store>, Sandboxless),
+    Sandboxless(Box<[Runner]>),
     Kata(Box<Pods>),
 }
+
+struct Select {
+    scope: Arc<str>,
+    fresh: bool,
+}
+
+struct Runner {
+    workspace: Workspace,
+    select: Arc<Slot<Select>>,
+    evicts: Arc<Inbox<Arc<str>>>,
+    busy: Arc<AtomicBool>,
+}
+
+struct Router {
+    store: Arc<dyn Store>,
+    caps: Caps,
+    select: Arc<Slot<Select>>,
+    evicts: Arc<Inbox<Arc<str>>>,
+    current: RefCell<Option<WorkspaceFs>>,
+    cached: RefCell<BTreeMap<Arc<str>, WorkspaceFs>>,
+}
+
+struct Files(Rc<Router>);
 
 struct Pods {
     client: Client<HttpTransport>,
@@ -162,26 +192,22 @@ pub struct Hands {
     settings: Settings,
     backend: Backend,
     open: Atom<Map<Arc<str>, Open>>,
-    running: Arc<AtomicUsize>,
 }
 
-struct Running(Arc<AtomicUsize>);
+struct Running(Arc<AtomicBool>);
 
 impl Running {
-    fn admit(running: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        running
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < max).then_some(count + 1)
-            })
+    fn admit(busy: &Arc<AtomicBool>) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
-        Some(Self(Arc::clone(running)))
+        Some(Self(Arc::clone(busy)))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let before = self.0.fetch_sub(1, Ordering::AcqRel);
-        assert!(before > 0, "a running slot is released once");
+        let before = self.0.swap(false, Ordering::AcqRel);
+        assert!(before, "a running slot is released once");
     }
 }
 
@@ -218,7 +244,7 @@ impl Drop for Claim<'_> {
 pub struct Retired {
     pub scope: Arc<str>,
     epoch: u64,
-    pod: bool,
+    opened: Option<Opened>,
 }
 
 pub struct Ran {
@@ -285,6 +311,209 @@ fn lower_priority(nice: i32) -> io::Result<()> {
     }
 }
 
+impl Router {
+    fn evict(&self) -> io::Result<()> {
+        let evicts = self.evicts.drain();
+        if evicts.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut cached = self.cached.borrow_mut();
+        for scope in evicts {
+            cached.remove(&scope);
+        }
+        Ok(())
+    }
+
+    async fn select(&self, scope: Arc<str>, fresh: bool) -> io::Result<()> {
+        self.current.replace(None);
+        let cached = self.cached.borrow_mut().remove(&scope);
+        let files = match cached {
+            Some(files) if fresh => files,
+            Some(files) => {
+                files.refresh().await?;
+                files
+            }
+            None => open_files(Arc::clone(&self.store), workspace_key(&scope), self.caps).await?,
+        };
+        self.cached.borrow_mut().insert(scope, files.clone());
+        self.current.replace(Some(files));
+        Ok(())
+    }
+}
+
+impl Files {
+    fn current(&self) -> Option<WorkspaceFs> {
+        self.0.current.borrow().clone()
+    }
+
+    fn with<T>(&self, call: impl FnOnce(&WorkspaceFs) -> Reply<T>) -> Reply<T> {
+        match self.current() {
+            Some(files) => call(&files),
+            None => Reply::Now(Err(io::ErrorKind::NotFound.into())),
+        }
+    }
+}
+
+impl FileSystem for Files {
+    fn stat(&self, path: &[u8], follow: bool) -> Reply<Stat> {
+        self.with(|files| FileSystem::stat(files, path, follow))
+    }
+
+    fn read(&self, path: &[u8], limit: u64) -> Reply<Bytes> {
+        self.with(|files| FileSystem::read(files, path, limit))
+    }
+
+    fn write(&self, path: &[u8], data: &[u8], how: Write) -> Reply<()> {
+        if path != CONTROL {
+            return self.with(|files| FileSystem::write(files, path, data, how));
+        }
+        if data.is_empty() {
+            return Reply::Now(self.0.evict());
+        }
+        match self.0.select.take() {
+            Some(Select { scope, fresh }) if scope.as_bytes() == data => {
+                let router = Rc::clone(&self.0);
+                Reply::Later(Box::pin(async move { router.select(scope, fresh).await }))
+            }
+            _ => Reply::Now(Err(io::ErrorKind::NotFound.into())),
+        }
+    }
+
+    fn list(&self, path: &[u8]) -> Reply<Vec<Vec<u8>>> {
+        self.with(|files| FileSystem::list(files, path))
+    }
+
+    fn list_kinds(&self, path: &[u8]) -> Reply<Vec<(Vec<u8>, Option<Kind>)>> {
+        self.with(|files| FileSystem::list_kinds(files, path))
+    }
+
+    fn mkdir(&self, path: &[u8], mode: u32) -> Reply<()> {
+        self.with(|files| FileSystem::mkdir(files, path, mode))
+    }
+
+    fn remove(&self, path: &[u8], what: Remove) -> Reply<()> {
+        self.with(|files| FileSystem::remove(files, path, what))
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8]) -> Reply<()> {
+        self.with(|files| FileSystem::rename(files, from, to))
+    }
+
+    fn symlink(&self, target: &[u8], link: &[u8]) -> Reply<()> {
+        self.with(|files| FileSystem::symlink(files, target, link))
+    }
+
+    fn read_link(&self, path: &[u8]) -> Reply<Vec<u8>> {
+        self.with(|files| FileSystem::read_link(files, path))
+    }
+
+    fn hard_link(&self, existing: &[u8], link: &[u8]) -> Reply<()> {
+        self.with(|files| FileSystem::hard_link(files, existing, link))
+    }
+
+    fn links(&self, path: &[u8], follow: bool) -> Option<Links> {
+        FileSystem::links(&self.current()?, path, follow)
+    }
+
+    fn set_mode(&self, path: &[u8], mode: u32) -> Reply<()> {
+        self.with(|files| FileSystem::set_mode(files, path, mode))
+    }
+
+    fn set_mtime(&self, path: &[u8], mtime_ns: i64) -> Reply<()> {
+        self.with(|files| FileSystem::set_mtime(files, path, mtime_ns))
+    }
+
+    fn upload(&self, path: &[u8], sha256: [u8; SHA256_BYTES]) -> Reply<Box<dyn FileUpload>> {
+        self.with(|files| FileSystem::upload(files, path, sha256))
+    }
+
+    fn download(&self, path: &[u8], limit: u64) -> Reply<FileDownload> {
+        self.with(|files| FileSystem::download(files, path, limit))
+    }
+
+    fn write_files(&self, list: &[WholeFile<'_>], dir_mode: u32) -> Reply<Wrote> {
+        self.with(|files| FileSystem::write_files(files, list, dir_mode))
+    }
+
+    fn answers_now(&self) -> bool {
+        self.current()
+            .is_some_and(|files| FileSystem::answers_now(&files))
+    }
+}
+
+impl Runner {
+    fn start(store: &Arc<dyn Store>, sandboxless: &Sandboxless) -> io::Result<Self> {
+        let (caps, limits, nice) = (sandboxless.caps, sandboxless.limits, sandboxless.nice);
+        let select = Arc::new(Slot::new(None));
+        let evicts = Arc::new(Inbox::default());
+        let store = Arc::clone(store);
+        let (selected, evicted) = (Arc::clone(&select), Arc::clone(&evicts));
+        let workspace = Workspace::start(Config {
+            files: Arc::new(move || -> Rc<dyn FileSystem> {
+                assert_eq!(
+                    std::thread::current().name(),
+                    Some(WORKER_THREAD),
+                    "a runner routes files on its own worker thread"
+                );
+                if let Err(error) = lower_priority(nice) {
+                    panic!("the workspace worker keeps hand_nice={nice}: {error}");
+                }
+                Rc::new(Files(Rc::new(Router {
+                    store: Arc::clone(&store),
+                    caps,
+                    select: Arc::clone(&selected),
+                    evicts: Arc::clone(&evicted),
+                    current: RefCell::new(None),
+                    cached: RefCell::new(BTreeMap::new()),
+                })))
+            }),
+            machine: Arc::new(|| -> Rc<dyn Machine> { Rc::new(Platform) }),
+            fetch: None,
+            credentials: None,
+            commands: Arc::new(|| -> Rc<dyn Commands> { Rc::new(NoCommands) }),
+            identity: Identity {
+                info: HostInfo::default(),
+                pid: std::process::id(),
+                user: USER.as_bytes().to_vec(),
+                group: USER.as_bytes().to_vec(),
+                home: WORK.as_bytes().to_vec(),
+            },
+            limits,
+            env: vec![
+                (b"HOME".to_vec(), WORK.as_bytes().to_vec()),
+                (b"PWD".to_vec(), WORK.as_bytes().to_vec()),
+                (b"USER".to_vec(), USER.as_bytes().to_vec()),
+                (b"PATH".to_vec(), PATH.as_bytes().to_vec()),
+            ],
+            without: Vec::new(),
+            strict: false,
+            git: true,
+            slice: SLICE,
+        })?;
+        Ok(Self {
+            workspace,
+            select,
+            evicts,
+            busy: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn arm(&self, scope: Arc<str>, fresh: bool) -> Vec<u8> {
+        let data = scope.as_bytes().to_vec();
+        let stale = self.select.put(Select { scope, fresh });
+        assert!(stale.is_none(), "a runner holds one select at a time");
+        data
+    }
+
+    fn evict(&self, scope: Arc<str>) {
+        self.evicts.push(scope);
+        let workspace = self.workspace.clone();
+        spawn(async move {
+            drop(workspace.write(CONTROL, &[]).await);
+        });
+    }
+}
+
 impl Hands {
     pub fn new(settings: Settings, store: Option<Arc<dyn Store>>) -> Result<Self, String> {
         assert!(settings.hands_max > 0, "hands_max is positive");
@@ -300,7 +529,11 @@ impl Hands {
                     sandboxless.nice >= 0 && sandboxless.nice <= NICE_MAX,
                     "hand_nice is a nice value"
                 );
-                Backend::Sandboxless(store, sandboxless.clone())
+                let runners = (0..sandboxless.running)
+                    .map(|_| Runner::start(&store, sandboxless))
+                    .collect::<io::Result<Box<[Runner]>>>()
+                    .map_err(|error| format!("hand runners: {error}"))?;
+                Backend::Sandboxless(runners)
             }
             (Mode::Sandboxless(_), None) => {
                 return Err("sandboxless hands need a store".to_owned());
@@ -324,7 +557,6 @@ impl Hands {
             settings,
             backend,
             open: Atom::new(Map::new()),
-            running: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -340,12 +572,18 @@ impl Hands {
     }
 
     pub fn running(&self) -> usize {
-        self.running.load(Ordering::Acquire)
+        match &self.backend {
+            Backend::Sandboxless(runners) => runners
+                .iter()
+                .filter(|runner| runner.busy.load(Ordering::Acquire))
+                .count(),
+            Backend::Kata(..) => 0,
+        }
     }
 
     pub const fn running_max(&self) -> usize {
         match &self.backend {
-            Backend::Sandboxless(_, sandboxless) => sandboxless.running,
+            Backend::Sandboxless(runners) => runners.len(),
             Backend::Kata(..) => self.settings.hands_max,
         }
     }
@@ -385,7 +623,7 @@ impl Hands {
                 };
                 open.remove(&evicted);
                 retired = Some(Retired {
-                    pod: matches!(entry.opened, Some(Opened::Pod(_))),
+                    opened: entry.opened,
                     scope: evicted,
                     epoch: entry.epoch,
                 });
@@ -435,7 +673,7 @@ impl Hands {
             for (scope, entry) in gone {
                 open.remove(&scope);
                 retired.push(Retired {
-                    pod: matches!(entry.opened, Some(Opened::Pod(_))),
+                    opened: entry.opened,
                     scope,
                     epoch: entry.epoch,
                 });
@@ -445,13 +683,15 @@ impl Hands {
     }
 
     pub async fn retire(&self, retired: Retired, owner_epoch: Option<u64>) {
-        let Backend::Kata(pods) = &self.backend else {
-            return;
-        };
-        if !retired.pod || owner_epoch != Some(retired.epoch) {
-            return;
+        match (&self.backend, retired.opened) {
+            (Backend::Sandboxless(runners), Some(Opened::Files(index))) => {
+                runners[index].evict(retired.scope);
+            }
+            (Backend::Kata(pods), Some(Opened::Pod(_))) if owner_epoch == Some(retired.epoch) => {
+                self.scale_down(pods, &retired.scope).await;
+            }
+            _ => {}
         }
-        self.scale_down(pods, &retired.scope).await;
     }
 
     pub async fn sweep(&self, owned: impl Fn(&str) -> bool) -> u64 {
@@ -525,10 +765,7 @@ impl Hands {
             "a script fits script_bytes"
         );
         let ran = match &self.backend {
-            Backend::Sandboxless(store, sandboxless) => {
-                self.sandboxless(store, sandboxless, claim, script, budget)
-                    .await
-            }
+            Backend::Sandboxless(runners) => self.sandboxless(runners, claim, script, budget).await,
             Backend::Kata(pods) => self.kata(pods, claim, script, budget).await,
         };
         if ran.as_ref().is_err_and(|error| *error != HandError::Busy) {
@@ -539,24 +776,45 @@ impl Hands {
 
     async fn sandboxless(
         &self,
-        store: &Arc<dyn Store>,
-        sandboxless: &Sandboxless,
+        runners: &[Runner],
         claim: &mut Claim<'_>,
         script: &str,
         budget: usize,
     ) -> Result<Ran, HandError> {
-        let running = Running::admit(&self.running, sandboxless.running).ok_or(HandError::Busy)?;
-        let workspace = match &claim.opened {
-            Some(Opened::Workspace(workspace)) => workspace.clone(),
+        let held = match &claim.opened {
+            Some(Opened::Files(index)) => Some(*index),
             Some(Opened::Pod(_)) => unreachable!("sandboxless hands never open pods"),
-            None => {
-                let workspace = self
-                    .start_workspace(store, sandboxless, &claim.scope)
-                    .await?;
-                claim.opened = Some(Opened::Workspace(workspace.clone()));
-                workspace
-            }
+            None => None,
         };
+        let (index, running) = held
+            .into_iter()
+            .chain(0..runners.len())
+            .find_map(|index| Some((index, Running::admit(&runners[index].busy)?)))
+            .ok_or(HandError::Busy)?;
+        let runner = &runners[index];
+        claim.opened = None;
+        if let Some(held) = held.filter(|held| *held != index) {
+            runners[held].evict(Arc::clone(&claim.scope));
+        }
+        let ran = self
+            .on_runner(runner, running, claim, held == Some(index), script, budget)
+            .await;
+        match &ran {
+            Ok(_) => claim.opened = Some(Opened::Files(index)),
+            Err(_) => runner.evict(Arc::clone(&claim.scope)),
+        }
+        ran
+    }
+
+    async fn on_runner(
+        &self,
+        runner: &Runner,
+        running: Running,
+        claim: &Claim<'_>,
+        fresh: bool,
+        script: &str,
+        budget: usize,
+    ) -> Result<Ran, HandError> {
         let command = nanocode_workspace::Command {
             script: script.to_owned(),
             cwd: WORK.as_bytes().to_vec(),
@@ -564,9 +822,14 @@ impl Hands {
             stdin: None,
             timeout: Some(Duration::from_millis(self.settings.run_ms)),
         };
+        let selected = runner.arm(Arc::clone(&claim.scope), fresh);
         let (told, answer) = oneshot::channel();
+        let workspace = runner.workspace.clone();
         spawn(async move {
-            let finished = workspace.run(command).await;
+            let finished = match workspace.write(CONTROL, &selected).await {
+                Ok(()) => workspace.run(command).await,
+                Err(error) => Err(format!("select: {error}")),
+            };
             drop(running);
             let _ = told.send(finished);
         });
@@ -599,69 +862,6 @@ impl Hands {
         })
     }
 
-    async fn start_workspace(
-        &self,
-        store: &Arc<dyn Store>,
-        sandboxless: &Sandboxless,
-        scope: &str,
-    ) -> Result<Workspace, HandError> {
-        let key = workspace_key(scope);
-        store.load(&key).await.map_err(|error| {
-            eprintln!("nanocloud: workspace {key} load: {error}");
-            HandError::Store
-        })?;
-        let (caps, limits, nice) = (sandboxless.caps, sandboxless.limits, sandboxless.nice);
-        let store = Arc::clone(store);
-        let started = spawn_blocking(move || {
-            Workspace::start(Config {
-                files: Arc::new(move || -> Rc<dyn FileSystem> {
-                    assert_eq!(
-                        std::thread::current().name(),
-                        Some(WORKER_THREAD),
-                        "a workspace opens its files on its own worker thread"
-                    );
-                    if let Err(error) = lower_priority(nice) {
-                        panic!("the workspace worker keeps hand_nice={nice}: {error}");
-                    }
-                    let opened =
-                        nanocode_sync::block_on(open_files(Arc::clone(&store), key.clone(), caps));
-                    Rc::new(opened.expect("the workspace loaded once before its worker started"))
-                }),
-                machine: Arc::new(|| -> Rc<dyn Machine> { Rc::new(Platform) }),
-                fetch: None,
-                credentials: None,
-                commands: Arc::new(|| -> Rc<dyn Commands> { Rc::new(NoCommands) }),
-                identity: Identity {
-                    info: HostInfo::default(),
-                    pid: std::process::id(),
-                    user: USER.as_bytes().to_vec(),
-                    group: USER.as_bytes().to_vec(),
-                    home: WORK.as_bytes().to_vec(),
-                },
-                limits,
-                env: vec![
-                    (b"HOME".to_vec(), WORK.as_bytes().to_vec()),
-                    (b"PWD".to_vec(), WORK.as_bytes().to_vec()),
-                    (b"USER".to_vec(), USER.as_bytes().to_vec()),
-                    (b"PATH".to_vec(), PATH.as_bytes().to_vec()),
-                ],
-                without: Vec::new(),
-                strict: false,
-                git: true,
-                slice: SLICE,
-            })
-        })
-        .await;
-        match started {
-            Ok(Ok(workspace)) => Ok(workspace),
-            Ok(Err(error)) => {
-                eprintln!("nanocloud: workspace start: {error}");
-                Err(HandError::Store)
-            }
-            Err(_) => Err(HandError::Store),
-        }
-    }
-
     async fn kata(
         &self,
         pods: &Pods,
@@ -672,7 +872,7 @@ impl Hands {
         for attempt in 0..2 {
             let address = match &claim.opened {
                 Some(Opened::Pod(address)) => Arc::clone(address),
-                Some(Opened::Workspace(_)) => unreachable!("kata hands never open workspaces"),
+                Some(Opened::Files(_)) => unreachable!("kata hands never open workspaces"),
                 None => {
                     let address =
                         start_pod(&pods.client, &pods.kata, &self.settings, &claim.scope).await?;

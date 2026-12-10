@@ -60,6 +60,7 @@ dependencies = [
 name = "nanocloud"
 version = "0.1.0"
 dependencies = [
+ "nanocode-bytes",
  "nanocode-digest",
  "nanocode-durability-core",
  "nanocode-executor",
