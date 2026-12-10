@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+target=${CARGO_TARGET_DIR:-$root/target/mutants}
+only=" $* "
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+replica=crates/nanocloud/src/replica.rs
+db=bin/nanocloud-dst/src/db.rs
+mutations=(
+    "ack-wrong-seq@$replica@s/replies\.push\(\(scope, seq, reply\)\)/replies.push((scope, seq + 1, reply))/@0..200"
+    "forward-retries-post@$replica@s/Err\(Refusal::Forward\) if request\.method == Method::Post =>/Err(Refusal::Forward) if false =>/@0..2000"
+    "seq-skips@$replica@s/let seq = fold\.head \+ \*rows \+ 1;/let seq = fold.head + *rows + 2;/@0..50"
+    "unfenced-commit@$replica@s/\.commit\(self\.part, Some\(self\.epoch\), &batch\)/.commit(self.part, None, \&batch)/@0..50"
+    "stale-read@$replica@s/(Ask::Read => \{\n\s*let fold = folded_view\(owner, scope\)\.await\?;\n)\s*owner\.fresh\(shared\.settings\.lease_ms\)\?;\n/\$1/@0..500"
+    "store-error-definite@$replica@s/Counters::bump\(&self\.shared\.counters\.uncertain\);/Counters::bump(&self.shared.counters.uncertain);\n                let _ = Refusal::Uncertain;/; s/drop\(reply\.send\(Err\(Refusal::Uncertain\)\)\);/drop(reply.send(Err(Refusal::Store)));/@0..1000"
+    "forward-definite@$replica@s/return Refusal::Uncertain\.answer\(out\);\n(\s*\}\n\s*Err\(refusal\) => last = Err\(refusal\),)/return Refusal::Forward.answer(out);\n\$1/@0..2000"
+    "run-no-replay@$replica@s/\.filter\(\|record\| record\.id == id\)/.filter(|_| false)/@0..300"
+    "epoch-reissued@$db@s/let claimed = self\.model\.claim_lease\(part, node, ttl_ms, grace_ms\)\.await\?;/let claimed = self.model.claim_lease(part, node, ttl_ms, grace_ms).await?.map(|(epoch, until)| (epoch.saturating_sub(1).max(1), until));/@0..300"
+    "stray-lease-kept@$replica@s/\.filter\(\|part\| shared\.owner\(\*part\)\.is_none\(\) && shared\.log\.held\(\*part\)\.is_some\(\)\)/.filter(|_| false)/@0..1000"
+    "pool-no-evict@$replica@s/ErrorKind::OutOfMemory && evict\(shared\)/ErrorKind::OutOfMemory \&\& false/@0..3000"
+    "reap-any-instance@$replica@s/ \|\| '\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\)//g; s/m\.presence LIKE '%\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\) AND //@9200..9300"
+    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@4300..4400"
+)
+caught=0
+missed=0
+for mutation in "${mutations[@]}"; do
+    IFS='@' read -r name file expr range <<<"$mutation"
+    if [ "$only" != "  " ] && [[ "$only" != *" $name "* ]]; then
+        continue
+    fi
+    rm -rf "$work/src"
+    mkdir -p "$work/src"
+    git -C "$root" ls-files -co --exclude-standard -z | (cd "$root" && xargs -0 cp --parents -t "$work/src")
+    before=$(sha256sum "$work/src/$file")
+    perl -0pi -e "$expr" "$work/src/$file"
+    if [ "$(sha256sum "$work/src/$file")" = "$before" ]; then
+        echo "MUTATION $name did not apply"
+        exit 2
+    fi
+    if ! (cd "$work/src" && CARGO_TARGET_DIR=$target cargo build --locked --release -p nanocloud-dst >"$work/build.log" 2>&1); then
+        tail -20 "$work/build.log"
+        echo "MUTATION $name does not build"
+        exit 2
+    fi
+    first=$("$target/release/nanocloud-dst" --seeds "$range" | grep -m1 '^FAIL' || true)
+    if [ -n "$first" ]; then
+        caught=$((caught + 1))
+        echo "CAUGHT $name $first"
+    else
+        missed=$((missed + 1))
+        echo "MISSED $name in seeds $range"
+    fi
+done
+echo "MUTATIONS caught=$caught missed=$missed"
+[ "$missed" -eq 0 ]

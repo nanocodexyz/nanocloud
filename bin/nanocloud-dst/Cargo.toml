@@ -1,0 +1,21 @@
+[package]
+name = "nanocloud-dst"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Deterministic simulator for nanocloud's partition ownership, leases, failover, forwarding and durable writes"
+
+[[bin]]
+name = "nanocloud-dst"
+path = "src/main.rs"
+
+[dependencies]
+nanocode-durability-core.workspace = true
+nanocode-io.workspace = true
+nanocode-partitions.workspace = true
+nanocode-scope.workspace = true
+nanocode-sync.workspace = true
+serde_json.workspace = true
+turnlog = { package = "nanocode-turnlog", git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }

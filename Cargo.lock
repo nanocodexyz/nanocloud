@@ -78,6 +78,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocloud-dst"
+version = "0.1.0"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-io",
+ "nanocode-partitions",
+ "nanocode-scope",
+ "nanocode-sync",
+ "nanocode-turnlog",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocloud-sim"
 version = "0.1.0"
 

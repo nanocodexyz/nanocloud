@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nanocode_durability_core::{Sql, SqlStatement, StoreError};
@@ -18,6 +18,7 @@ use nanocode_turnlog::parted::{Append, PartStore, PartedLog, SqlParts, Verdict};
 
 use crate::{
     body::{self, BodyError, Fold, FoldError, Limits},
+    clock::Instant,
     hands::{CALL_SLACK_MS, HandError, Hands},
     http::{Conn, Method, Out, Overflow, Pool, Request},
 };
