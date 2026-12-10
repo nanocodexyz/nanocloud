@@ -91,6 +91,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocloud-tui"
+version = "0.1.0"
+dependencies = [
+ "nanocode-executor",
+ "nanocode-http",
+ "nanocode-sync",
+ "nanocode-tui",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-agent-types"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=0273de9cf71ee44a837a0be4a28954870f2ca04e#0273de9cf71ee44a837a0be4a28954870f2ca04e"
@@ -469,6 +480,20 @@ version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=0273de9cf71ee44a837a0be4a28954870f2ca04e#0273de9cf71ee44a837a0be4a28954870f2ca04e"
 dependencies = [
  "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-tui"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=0273de9cf71ee44a837a0be4a28954870f2ca04e#0273de9cf71ee44a837a0be4a28954870f2ca04e"
+dependencies = [
+ "memchr",
+ "nanocode-digest",
+ "nanocode-executor",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-trace",
+ "serde",
 ]
 
 [[package]]

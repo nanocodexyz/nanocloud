@@ -15,7 +15,7 @@ registry_count=$(grep -c 'registry+' Cargo.lock 2>/dev/null || true)
 [ "$registry_count" -eq 0 ] || fail "Cargo.lock has $registry_count registry+ sources (must be 0)"
 pass "Cargo.lock has 0 registry+ sources"
 
-for f in crates/nanocloud/src/*.rs bin/nanocloud-dst/src/*.rs; do
+for f in crates/nanocloud/src/*.rs bin/nanocloud-dst/src/*.rs bin/nanocloud-tui/src/*.rs; do
     [ -f "$f" ] || continue
 
     count=$(grep -cE '^[[:space:]]*//' "$f" 2>/dev/null || true)

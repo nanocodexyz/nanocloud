@@ -80,6 +80,35 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata   
 
 `deploy/kind/e2e.sh [sandboxless|kata]` builds both images, installs the chart on kind, checks a run, its replay and file persistence, then runs a hard kill drill and a SIGTERM drill with `nanocloud drive` and fails on any lost, duplicated or mismatched acknowledged write. On kind, kata mode maps the `kata` RuntimeClass to runc unless `REAL_KATA=1`, which installs kata-deploy (`KATA_VERSION`) on the kind node and runs hands as kata VMs under `RUNTIME_CLASS` (default `kata-qemu`); it needs `/dev/kvm` and the `vhost_vsock` module on the host. `CLUSTER`, `TAG`, `PORT` and `OUT` pick the kind cluster, image tag, local port and log prefix; each run talks to its cluster through its own `$OUT/nanocloud-<cluster>-<mode>.kubeconfig` and leaves the current kubectl context alone, so several runs can share one machine.
 
+## Terminal client
+
+`bin/nanocloud-tui` is a terminal client for a scope's agent sessions and automations, built on `nanocode-tui` and `nanocode-http`.
+
+```sh
+cargo build --release -p nanocloud-tui
+target/release/nanocloud-tui --url http://127.0.0.1:8080 --scope demo
+target/release/nanocloud-tui login     # check the server and scope and save them (and a bearer token, if given)
+```
+
+The server comes from `--url`, `NANOCLOUD_URL`, the address saved by `login`, then `http://127.0.0.1:8080`; the scope from `--scope`, `NANOCLOUD_SCOPE`, the saved scope, then `default`; a bearer token, for a server behind an auth proxy, from `NANOCLOUD_TOKEN` or the saved token (`l` on the home screen sets one).
+
+Home lists sessions as Running, Needs you and Recent, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); `tab` switches to automations, where `p` pauses or resumes, `r` runs one now and `enter` lists its runs and opens a run's session. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a message (queued as the next turn while one runs), `esc` twice cancels the running turn, `v` or `/review` shows the files the agent's edit tools changed (Claude `Edit`/`MultiEdit`/`Write` and Codex `apply_patch` calls that did not fail) as diffs, and `?` lists every key.
+
+Every request counts against the server, so the client asks only for what the screen needs and shows the running count in its header:
+
+| Action | Requests |
+| --- | --- |
+| start | 1 `GET sessions` (automations load when their tab opens: 1 list and 1 runs page) |
+| preview | 1 `GET events?after=0&wait_ms=0`, cached until the session's `updated_ms` changes |
+| open a session | 1 long poll; a previewed session reuses its preview and starts waiting at its cursor |
+| live tab | 1 `GET events?after=N&wait_ms=20000` in flight, so an idle tab costs 3 a minute; while a turn streams, each answer is followed by a 250 ms pause so events arrive in batches |
+| new session, send, cancel | 1 each |
+| review | 0, built from the events the tab already has |
+| pause, resume, run now | 1 each, applied locally without reloading the list |
+| back home | 1 `GET sessions` when the list is older than 30 s |
+
+Failed polls retry after 1 s, doubling to 30 s; 401 or 403 asks for a token, and 404 closes the stream.
+
 ## CI and releases
 
 [CI](.github/workflows/ci.yml) runs on GitHub-hosted runners for every push to master and every pull request: the lockfile check (no registry packages), `cargo fmt`, `clippy -D warnings` and `cargo build --locked --release`, `helm lint` in both hand modes, and `deploy/kind/e2e.sh` for sandboxless hands and for kata hands as real VMs on the runner's KVM. The e2e jobs build the images from the CI binary (`--build-arg BIN=bin-prebuilt --build-context prebuilt=<dir>`); a plain `docker build` compiles from source.
