@@ -36,6 +36,9 @@ hands:
   runMs: 30000
   idleMs: 300000
   pool: 8
+  running: ""
+  nice: 10
+  memoryPercent: 50
   kata:
     namespace: nanocloud-hands
     createNamespace: true

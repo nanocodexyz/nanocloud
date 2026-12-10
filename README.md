@@ -49,6 +49,8 @@ flowchart LR
 
 Exit codes: 124 timeout (`run_ms`), 125 refused, 126 unanswered, 130 cancelled. At most `hands_max` hands are open per replica; the least recently used idle one is evicted first, and a busy one answers 429.
 
+Sandboxless hands share the replica, so `serve` bounds them from its own resources. `hands_running` (default: CPUs minus `threads`, at least 1) runs may execute at once; one more answers 429 `hand_busy`, and a slot stays taken until its shell has actually stopped, even after the caller's deadline. `hands_memory_percent` (default 100) of `hands_memory` (required; the chart passes the API memory limit through the downward API and `hands.memoryPercent`) is split in half: `hand_bytes` of files for each of `hands_max` open hands, and `run_bytes` for each running shell, whose fuel (which counts every byte a run builds as well as its steps) is `run_bytes` over the measured 4 bytes a fuel unit can hold; file operations are sized to `run_ms` from the measured shell rate, and `run_ms` stops every run. Each shell worker thread raises its nice value by `hand_nice` (default 10) so the event loop keeps answering while runs saturate the CPU.
+
 Kata mode follows Pyramid's hand pods: `runtimeClassName: kata`, `OnDelete` updates, PVC retention Delete on delete and Retain on scale down, no service account token, no service links, RuntimeDefault seccomp, `fsGroup: 1000`, Istio off, the `security.tempo.xyz/exception-*` annotations, a namespace with PSA `privileged`, a ValidatingAdmissionPolicy that admits only kata pods without host namespaces, host paths or host ports, a ResourceQuota, and network policies that deny by default, allow ingress only from API pods on the hand port and egress only to DNS and the public internet.
 
 ## Run it
@@ -60,7 +62,7 @@ docker run -d --name ncpg -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:19
 export DATABASE_URL=postgres://postgres:pw@127.0.0.1:55432/postgres
 cargo build --release
 target/release/nanocloud migrate parts=32
-for p in 1 2 3; do NANOCLOUD_CHAOS=1 target/release/nanocloud serve listen=127.0.0.1:808$p parts=32 & done
+for p in 1 2 3; do NANOCLOUD_CHAOS=1 target/release/nanocloud serve listen=127.0.0.1:808$p parts=32 hands_memory=268435456 & done
 curl -s -XPOST localhost:8081/scope/demo/run -d '{"k":"r1","v":"echo hi > f; cat f"}'
 target/release/nanocloud drive $DATABASE_URL replicas=127.0.0.1:8081,127.0.0.1:8082,127.0.0.1:8083 parts=32 seconds=20 kill=http@8 victim=127.0.0.1:8083
 ```

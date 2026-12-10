@@ -292,6 +292,7 @@ impl Counters {
             ("connections_free", shared.inbound.free() as u64),
             ("forwards_free", shared.outbound.free() as u64),
             ("hands_open", shared.hands.opened() as u64),
+            ("hands_running", shared.hands.running() as u64),
             (
                 "buffer_bytes",
                 (shared.inbound.bytes() + shared.outbound.bytes()) as u64,

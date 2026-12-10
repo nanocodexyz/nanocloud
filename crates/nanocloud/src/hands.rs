@@ -1,14 +1,18 @@
 use std::{
+    ffi::c_int,
     io,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use nanocode_executor::{sleep, spawn_blocking, timeout};
+use nanocode_executor::{sleep, spawn, spawn_blocking, timeout};
 use nanocode_kube::{Client, HttpTransport, Resource};
 use nanocode_shell::{Commands, FileSystem, HostInfo, Identity, Machine, NoCommands};
-use nanocode_sync::{Atom, Map};
+use nanocode_sync::{Atom, Map, oneshot};
 use nanocode_workspace::{Config, Ended, Platform, Workspace};
 use nanocode_workspace_fs::{Caps, Store, WorkspaceFs};
 use serde_json::{Value, json};
@@ -33,6 +37,9 @@ const DIRECTORY: u32 = 0o755;
 const SLICE: u32 = 4_096;
 const USER: &str = "nanocloud";
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+const WORKER_THREAD: &str = "workspace";
+const NICE_FAILED: c_int = -1;
+pub const NICE_MAX: i32 = 19;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const KUBE_LIMITS: nanocode_kube::Limits = nanocode_kube::Limits {
@@ -70,8 +77,16 @@ pub struct Kata {
 }
 
 #[derive(Clone, Debug)]
+pub struct Sandboxless {
+    pub running: usize,
+    pub nice: i32,
+    pub caps: Caps,
+    pub limits: nanocode_shell::Limits,
+}
+
+#[derive(Clone, Debug)]
 pub enum Mode {
-    Sandboxless,
+    Sandboxless(Sandboxless),
     Kata(Kata),
 }
 
@@ -83,7 +98,6 @@ pub struct Settings {
     pub idle_ms: u64,
     pub script_bytes: usize,
     pub output_bytes: usize,
-    pub caps: Caps,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +113,7 @@ pub enum HandError {
 impl Settings {
     pub const fn start_ms(&self) -> u64 {
         match &self.mode {
-            Mode::Sandboxless => 0,
+            Mode::Sandboxless(_) => 0,
             Mode::Kata(kata) => kata.start_ms,
         }
     }
@@ -133,7 +147,7 @@ struct Open {
 }
 
 enum Backend {
-    Sandboxless(Arc<dyn Store>),
+    Sandboxless(Arc<dyn Store>, Sandboxless),
     Kata(Box<Pods>),
 }
 
@@ -147,6 +161,27 @@ pub struct Hands {
     settings: Settings,
     backend: Backend,
     open: Atom<Map<Arc<str>, Open>>,
+    running: Arc<AtomicUsize>,
+}
+
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn admit(running: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < max).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(running)))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let before = self.0.fetch_sub(1, Ordering::AcqRel);
+        assert!(before > 0, "a running slot is released once");
+    }
 }
 
 pub struct Claim<'a> {
@@ -221,6 +256,31 @@ fn workspace_key(scope: &str) -> String {
     format!("nanocloud:{scope}")
 }
 
+#[cfg(target_os = "linux")]
+fn lower_priority(nice_increment: i32) -> io::Result<()> {
+    unsafe extern "C" {
+        fn nice(increment: c_int) -> c_int;
+        fn __errno_location() -> *mut c_int;
+    }
+    unsafe { *__errno_location() = 0 };
+    let niced = unsafe { nice(nice_increment) };
+    match (niced, io::Error::last_os_error().raw_os_error()) {
+        (NICE_FAILED, Some(code)) if code != 0 => Err(io::Error::from_raw_os_error(code)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_priority(nice: i32) -> io::Result<()> {
+    match nice {
+        0 => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "lowering one thread's priority needs Linux",
+        )),
+    }
+}
+
 impl Hands {
     pub fn new(settings: Settings, store: Option<Arc<dyn Store>>) -> Result<Self, String> {
         assert!(settings.hands_max > 0, "hands_max is positive");
@@ -230,8 +290,17 @@ impl Hands {
             "a run answer has room for output"
         );
         let backend = match (&settings.mode, store) {
-            (Mode::Sandboxless, Some(store)) => Backend::Sandboxless(store),
-            (Mode::Sandboxless, None) => return Err("sandboxless hands need a store".to_owned()),
+            (Mode::Sandboxless(sandboxless), Some(store)) => {
+                assert!(sandboxless.running > 0, "hands_running is positive");
+                assert!(
+                    sandboxless.nice >= 0 && sandboxless.nice <= NICE_MAX,
+                    "hand_nice is a nice value"
+                );
+                Backend::Sandboxless(store, sandboxless.clone())
+            }
+            (Mode::Sandboxless(_), None) => {
+                return Err("sandboxless hands need a store".to_owned());
+            }
             (Mode::Kata(kata), _) => {
                 let client = Client::in_cluster(KUBE_LIMITS)
                     .map_err(|error| format!("kata hands need in-cluster credentials: {error}"))?;
@@ -251,6 +320,7 @@ impl Hands {
             settings,
             backend,
             open: Atom::new(Map::new()),
+            running: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -260,8 +330,19 @@ impl Hands {
 
     pub const fn mode(&self) -> &'static str {
         match self.backend {
-            Backend::Sandboxless(_) => "sandboxless",
+            Backend::Sandboxless(..) => "sandboxless",
             Backend::Kata(..) => "kata",
+        }
+    }
+
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+
+    pub const fn running_max(&self) -> usize {
+        match &self.backend {
+            Backend::Sandboxless(_, sandboxless) => sandboxless.running,
+            Backend::Kata(..) => self.settings.hands_max,
         }
     }
 
@@ -399,10 +480,13 @@ impl Hands {
             "a script fits script_bytes"
         );
         let ran = match &self.backend {
-            Backend::Sandboxless(store) => self.sandboxless(store, claim, script, budget).await,
+            Backend::Sandboxless(store, sandboxless) => {
+                self.sandboxless(store, sandboxless, claim, script, budget)
+                    .await
+            }
             Backend::Kata(pods) => self.kata(pods, claim, script, budget).await,
         };
-        if ran.is_err() {
+        if ran.as_ref().is_err_and(|error| *error != HandError::Busy) {
             claim.opened = None;
         }
         ran
@@ -411,15 +495,19 @@ impl Hands {
     async fn sandboxless(
         &self,
         store: &Arc<dyn Store>,
+        sandboxless: &Sandboxless,
         claim: &mut Claim<'_>,
         script: &str,
         budget: usize,
     ) -> Result<Ran, HandError> {
+        let running = Running::admit(&self.running, sandboxless.running).ok_or(HandError::Busy)?;
         let workspace = match &claim.opened {
             Some(Opened::Workspace(workspace)) => workspace.clone(),
             Some(Opened::Pod(_)) => unreachable!("sandboxless hands never open pods"),
             None => {
-                let workspace = self.start_workspace(store, &claim.scope).await?;
+                let workspace = self
+                    .start_workspace(store, sandboxless, &claim.scope)
+                    .await?;
                 claim.opened = Some(Opened::Workspace(workspace.clone()));
                 workspace
             }
@@ -431,14 +519,30 @@ impl Hands {
             stdin: None,
             timeout: Some(Duration::from_millis(self.settings.run_ms)),
         };
+        let (told, answer) = oneshot::channel();
+        spawn(async move {
+            let finished = workspace.run(command).await;
+            drop(running);
+            let _ = told.send(finished);
+        });
         let bound = Duration::from_millis(self.settings.run_ms + CALL_SLACK_MS);
-        let finished = match timeout(bound, workspace.run(command)).await {
-            Ok(Ok(finished)) => finished,
-            Ok(Err(error)) => {
+        let finished = match timeout(bound, answer).await {
+            Ok(Ok(Ok(finished))) => finished,
+            Ok(Ok(Err(error))) => {
                 eprintln!("nanocloud: workspace {} run: {error}", claim.scope);
                 return Err(HandError::Store);
             }
-            Err(_) => return Err(HandError::Store),
+            Ok(Err(_)) => {
+                eprintln!("nanocloud: workspace {} run dropped", claim.scope);
+                return Err(HandError::Store);
+            }
+            Err(_) => {
+                eprintln!(
+                    "nanocloud: workspace {} run outlived {bound:?}, its slot held until its worker stops",
+                    claim.scope
+                );
+                return Err(HandError::Store);
+            }
         };
         let mut output = String::with_capacity(budget);
         let mut joined = finished.ran.stdout;
@@ -453,6 +557,7 @@ impl Hands {
     async fn start_workspace(
         &self,
         store: &Arc<dyn Store>,
+        sandboxless: &Sandboxless,
         scope: &str,
     ) -> Result<Workspace, HandError> {
         let key = workspace_key(scope);
@@ -460,11 +565,19 @@ impl Hands {
             eprintln!("nanocloud: workspace {key} load: {error}");
             HandError::Store
         })?;
-        let caps = self.settings.caps;
+        let (caps, limits, nice) = (sandboxless.caps, sandboxless.limits, sandboxless.nice);
         let store = Arc::clone(store);
         let started = spawn_blocking(move || {
             Workspace::start(Config {
                 files: Arc::new(move || -> Rc<dyn FileSystem> {
+                    assert_eq!(
+                        std::thread::current().name(),
+                        Some(WORKER_THREAD),
+                        "a workspace opens its files on its own worker thread"
+                    );
+                    if let Err(error) = lower_priority(nice) {
+                        panic!("the workspace worker keeps hand_nice={nice}: {error}");
+                    }
                     let opened =
                         nanocode_sync::block_on(open_files(Arc::clone(&store), key.clone(), caps));
                     Rc::new(opened.expect("the workspace loaded once before its worker started"))
@@ -480,13 +593,7 @@ impl Hands {
                     group: USER.as_bytes().to_vec(),
                     home: WORK.as_bytes().to_vec(),
                 },
-                limits: nanocode_shell::Limits {
-                    fuel: u64::MAX,
-                    output: caps.file_bytes,
-                    file: caps.file_bytes,
-                    operations: u64::MAX,
-                    depth: nanocode_shell::DEFAULT_DEPTH,
-                },
+                limits,
                 env: vec![
                     (b"HOME".to_vec(), WORK.as_bytes().to_vec()),
                     (b"PWD".to_vec(), WORK.as_bytes().to_vec()),

@@ -83,6 +83,15 @@ spec:
             - hands_pool={{ .Values.hands.pool }}
             - run_ms={{ .Values.hands.runMs }}
             - hand_idle_ms={{ .Values.hands.idleMs }}
+            {{- if not $kata }}
+            {{- $_ := required "api.resources.limits.memory bounds sandboxless hands" .Values.api.resources.limits.memory }}
+            - hands_memory=$(NANOCLOUD_MEMORY_LIMIT)
+            - hands_memory_percent={{ .Values.hands.memoryPercent }}
+            - hand_nice={{ .Values.hands.nice }}
+            {{- with .Values.hands.running }}
+            - hands_running={{ . }}
+            {{- end }}
+            {{- end }}
             {{- if $kata }}
             - hands_namespace={{ .Values.hands.kata.namespace }}
             - hand_image={{ include "nanocloud.handImage" . }}
@@ -109,6 +118,8 @@ spec:
               value: {{ ternary "1" "0" .Values.api.chaos | quote }}
             - name: DATABASE_URL
               valueFrom: {secretKeyRef: {name: {{ include "nanocloud.dbSecret" . }}, key: {{ include "nanocloud.dbKey" . }}}}
+            - name: NANOCLOUD_MEMORY_LIMIT
+              valueFrom: {resourceFieldRef: {containerName: api, resource: limits.memory, divisor: "1"}}
           ports:
             - {name: http, containerPort: {{ .Values.api.listenPort }}}
           readinessProbe:

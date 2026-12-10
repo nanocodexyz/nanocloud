@@ -13,7 +13,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [parts=N role_timeouts=1] | serve [URL] [listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= kill=PID|http@S victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [parts=N role_timeouts=1] | serve [URL] [listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= kill=PID|http@S victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_member";
@@ -24,13 +24,15 @@ const LISTEN_DEFAULT: &str = "0.0.0.0:8080";
 const ENV_PREFIX: &str = "NANOCLOUD_";
 const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
 const RUN_MS_DEFAULT: u64 = 30_000;
-const CAPS: Caps = Caps {
-    file_bytes: 64 << 20,
-    workspace_bytes: 1 << 30,
-    paths: 1 << 20,
-    ops: 1 << 16,
-    path_bytes: 4_096,
-};
+const THREADS_DEFAULT: u64 = 2;
+const HAND_NICE_DEFAULT: u64 = 10;
+const SHELL_BYTES_PER_FUEL: u64 = 4;
+const FILE_LOOP_OPERATIONS_PER_SECOND: u64 = 1_045;
+const MILLIS_PER_SECOND: u64 = 1_000;
+const HANDS_MEMORY_HALVES: u64 = 2;
+const PERCENT: u64 = 100;
+const PATH_BYTES: usize = 4_096;
+const CHANGE_OPS: usize = 1 << 16;
 const ROLE_TIMEOUTS: [&str; 3] = [
     "ALTER ROLE CURRENT_USER SET statement_timeout = '15s'",
     "ALTER ROLE CURRENT_USER SET lock_timeout = '5s'",
@@ -194,17 +196,18 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         (settings.connections_max + settings.forwards_max)
             * (settings.input_bytes() + settings.output_bytes()),
     );
-    let hands = hands_settings(options, &settings, &size)?;
+    let threads = options.number("threads", THREADS_DEFAULT)?;
+    let hands = hands_settings(options, &settings, threads, &size)?;
     let data = pg(url, size("pool", 8)?)?;
     let hands_sql = match hands.mode {
-        hands::Mode::Sandboxless => Some(pg(url, size("hands_pool", 8)?)?),
+        hands::Mode::Sandboxless(_) => Some(pg(url, size("hands_pool", 8)?)?),
         hands::Mode::Kata(_) => None,
     };
     let deadline = Duration::from_millis(settings.renew_deadline_ms.max(2));
     let leases = pg_within(url, size("lease_pool", 2)?, deadline)?;
     let members = pg_within(url, 1, deadline)?;
     let log = Arc::new(PartedLog::fenced(store(&leases), parts, &advertise));
-    runtime(options.number("threads", 2)?)?.block_on(async {
+    runtime(threads)?.block_on(async {
         let last = Partition(parts.get() - 1);
         log.store()
             .fence(last)
@@ -232,9 +235,10 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         };
         let hands = hands::Hands::new(hands, workspaces)?;
         eprintln!(
-            "nanocloud serving on {listen} as {advertise} parts={parts} hands={} hands_max={}",
+            "nanocloud serving on {listen} as {advertise} parts={parts} hands={} hands_max={} hands_running={}",
             hands.mode(),
-            hands.settings().hands_max
+            hands.settings().hands_max,
+            hands.running_max()
         );
         let stores = replica::Stores {
             data: store(&data),
@@ -245,14 +249,118 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     })
 }
 
+fn sandboxless(
+    options: &Options,
+    hands_max: usize,
+    run_ms: u64,
+    threads: u64,
+    size: &dyn Fn(&str, u64) -> Result<usize, String>,
+) -> Result<hands::Sandboxless, String> {
+    let cpus = std::thread::available_parallelism()
+        .map_err(|error| format!("the CPUs this process may use: {error}"))?
+        .get();
+    let serving = usize::try_from(threads).map_err(|_| "threads does not fit".to_owned())?;
+    let running = size("hands_running", cpus.saturating_sub(serving).max(1) as u64)?;
+    let memory = options.text("hands_memory").ok_or(
+        "hands=sandboxless needs hands_memory=BYTES, of which hands_memory_percent (default 100) is the memory all of a replica's hands may hold",
+    )?;
+    let memory: u64 = memory
+        .parse()
+        .map_err(|_| format!("hands_memory={memory} is not a number"))?;
+    let percent = options.number("hands_memory_percent", PERCENT)?;
+    if percent == 0 || percent > PERCENT {
+        return Err(format!(
+            "hands_memory_percent={percent} is not a share of hands_memory between 1 and {PERCENT}"
+        ));
+    }
+    let memory = memory / PERCENT * percent + memory % PERCENT * percent / PERCENT;
+    let half = memory / HANDS_MEMORY_HALVES;
+    let hand_bytes = options.number("hand_bytes", half / hands_max as u64)?;
+    let run_bytes = options.number("run_bytes", half / running as u64)?;
+    let needed = hand_bytes
+        .saturating_mul(hands_max as u64)
+        .saturating_add(run_bytes.saturating_mul(running as u64));
+    if needed > memory {
+        return Err(format!(
+            "hands_max={hands_max} open hands of hand_bytes={hand_bytes} and hands_running={running} runs of run_bytes={run_bytes} need {needed} bytes, over hands_memory={memory}"
+        ));
+    }
+    let paths = usize::try_from(hand_bytes / PATH_BYTES as u64)
+        .map_err(|_| "hand_bytes does not fit".to_owned())?;
+    if paths == 0 {
+        return Err(format!(
+            "hand_bytes={hand_bytes} (half of hands_memory={memory} over hands_max={hands_max}) holds no {PATH_BYTES}-byte path"
+        ));
+    }
+    let fuel = run_bytes / SHELL_BYTES_PER_FUEL;
+    if fuel == 0 {
+        return Err(format!(
+            "run_bytes={run_bytes} (half of hands_memory={memory} over hands_running={running}) gives no fuel at {SHELL_BYTES_PER_FUEL} bytes per unit"
+        ));
+    }
+    let budget = |rate: u64, what: &str| {
+        rate.checked_mul(run_ms)
+            .map(|total| total / MILLIS_PER_SECOND)
+            .filter(|total| *total > 0)
+            .ok_or_else(|| format!("run_ms={run_ms} gives no {what} budget"))
+    };
+    let nice = i32::try_from(options.number("hand_nice", HAND_NICE_DEFAULT)?)
+        .ok()
+        .filter(|nice| *nice <= hands::NICE_MAX)
+        .ok_or_else(|| {
+            format!(
+                "hand_nice must be a nice increment from 0 to {}",
+                hands::NICE_MAX
+            )
+        })?;
+    if nice != 0 && !cfg!(target_os = "linux") {
+        return Err(
+            "hand_nice lowers one thread's priority, which needs Linux: set hand_nice=0".to_owned(),
+        );
+    }
+    let caps = Caps {
+        file_bytes: hand_bytes,
+        workspace_bytes: hand_bytes,
+        paths,
+        ops: CHANGE_OPS,
+        path_bytes: PATH_BYTES,
+    };
+    let limits = nanocode_shell::Limits {
+        fuel,
+        output: run_bytes,
+        file: hand_bytes,
+        operations: budget(FILE_LOOP_OPERATIONS_PER_SECOND, "operations")?,
+        depth: nanocode_shell::DEFAULT_DEPTH,
+    };
+    eprintln!(
+        "nanocloud sandboxless hands_running={running} of cpus={cpus} hands_memory={memory} hand_bytes={hand_bytes} run_bytes={run_bytes} fuel={} operations={} hand_nice={nice}",
+        limits.fuel, limits.operations
+    );
+    Ok(hands::Sandboxless {
+        running,
+        nice,
+        caps,
+        limits,
+    })
+}
+
 fn hands_settings(
     options: &Options,
     settings: &replica::Settings,
+    threads: u64,
     size: &dyn Fn(&str, u64) -> Result<usize, String>,
 ) -> Result<hands::Settings, String> {
     let text = |key: &str, default: &str| options.text(key).unwrap_or(default).to_owned();
+    let hands_max = size("hands_max", 64)?;
+    let run_ms = options.number("run_ms", RUN_MS_DEFAULT)?;
+    let idle_ms = options.number("hand_idle_ms", 300_000)?;
+    if run_ms == 0 || idle_ms == 0 {
+        return Err("run_ms and hand_idle_ms must be positive".to_owned());
+    }
     let mode = match options.text("hands").unwrap_or("sandboxless") {
-        "sandboxless" => hands::Mode::Sandboxless,
+        "sandboxless" => {
+            hands::Mode::Sandboxless(sandboxless(options, hands_max, run_ms, threads, size)?)
+        }
         "kata" => {
             let port =
                 u16::try_from(options.number("hand_port", u64::from(hands::HAND_PORT_DEFAULT))?)
@@ -279,11 +387,6 @@ fn hands_settings(
         }
         other => return Err(format!("hands={other} is neither sandboxless nor kata")),
     };
-    let run_ms = options.number("run_ms", RUN_MS_DEFAULT)?;
-    let idle_ms = options.number("hand_idle_ms", 300_000)?;
-    if run_ms == 0 || idle_ms == 0 {
-        return Err("run_ms and hand_idle_ms must be positive".to_owned());
-    }
     let output_bytes = settings
         .limits
         .value_bytes_max
@@ -292,12 +395,11 @@ fn hands_settings(
         .ok_or("value_bytes_max leaves no room for run output")?;
     Ok(hands::Settings {
         mode,
-        hands_max: size("hands_max", 64)?,
+        hands_max,
         run_ms,
         idle_ms,
         script_bytes: settings.limits.value_bytes_max,
         output_bytes,
-        caps: CAPS,
     })
 }
 
