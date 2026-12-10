@@ -48,12 +48,14 @@ pub struct Session {
     pub model: String,
     pub state: String,
     pub turns: u64,
-    pub updated_ms: i64,
+    pub events: u64,
+    pub created_ms: i64,
 }
 
 #[derive(Clone, Debug)]
 pub struct Event {
     pub seq: u64,
+    pub turn: u64,
     pub kind: String,
     pub data: Value,
 }
@@ -62,26 +64,15 @@ pub struct Event {
 pub struct Page {
     pub events: Vec<Event>,
     pub next: u64,
-    pub status: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Automation {
     pub id: String,
-    pub name: String,
-    pub schedule: String,
-    pub paused: bool,
+    pub prompt: String,
+    pub cron: String,
     pub next_ms: Option<i64>,
-    pub last: String,
-    pub last_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Run {
-    pub at_ms: i64,
-    pub trigger: String,
-    pub status: String,
-    pub session: Option<String>,
+    pub session: String,
 }
 
 pub fn text(value: &Value, keys: &[&str]) -> String {
@@ -110,17 +101,22 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+fn count(value: &Value, key: &str) -> u64 {
+    number(value, &[key])
+        .and_then(|count| u64::try_from(count).ok())
+        .unwrap_or_default()
+}
+
 fn session(value: &Value) -> Session {
     Session {
-        id: text(value, &["session", "id"]),
+        id: text(value, &["id"]),
         title: String::new(),
         backend: text(value, &["harness"]),
         model: text(value, &["model"]),
-        state: text(value, &["status"]),
-        turns: number(value, &["turns"])
-            .and_then(|turns| u64::try_from(turns).ok())
-            .unwrap_or_default(),
-        updated_ms: number(value, &["updated_ms", "created_ms"]).unwrap_or_default(),
+        state: text(value, &["state"]),
+        turns: count(value, "turns"),
+        events: count(value, "events"),
+        created_ms: number(value, &["created_ms"]).unwrap_or_default(),
     }
 }
 
@@ -132,42 +128,19 @@ fn event(value: &Value) -> Option<Event> {
     }
     Some(Event {
         seq,
+        turn: count(value, "turn"),
         kind,
         data: value.get("data").cloned().unwrap_or(Value::Null),
     })
 }
 
-fn run_time(run: &Value) -> Option<i64> {
-    number(run, &["at_ms", "tick_ms"])
-}
-
 fn automation(value: &Value) -> Automation {
-    let last = value.get("last").filter(|last| last.is_object());
-    let cron = text(value, &["cron"]);
-    let tz = text(value, &["tz"]);
-    let schedule = match (cron.is_empty(), tz.as_str()) {
-        (true, _) => "webhook".to_owned(),
-        (false, "" | "UTC") => cron,
-        (false, tz) => format!("{cron} {tz}"),
-    };
     Automation {
-        id: text(value, &["automation", "id"]),
-        name: text(value, &["name"]),
-        schedule,
-        paused: value.get("paused").and_then(Value::as_bool) == Some(true),
+        id: text(value, &["id"]),
+        prompt: text(value, &["prompt"]),
+        cron: text(value, &["cron"]),
         next_ms: number(value, &["next_ms"]),
-        last: last.map(|run| text(run, &["status"])).unwrap_or_default(),
-        last_ms: last.and_then(run_time),
-    }
-}
-
-fn run(value: &Value) -> Run {
-    let session = text(value, &["session"]);
-    Run {
-        at_ms: run_time(value).unwrap_or_default(),
-        trigger: text(value, &["trigger"]),
-        status: text(value, &["status"]),
-        session: (!session.is_empty()).then_some(session),
+        session: text(value, &["session"]),
     }
 }
 
@@ -242,7 +215,7 @@ impl Api {
         body: Option<Value>,
         wait: Duration,
     ) -> Answer<Value> {
-        let url = format!("{}/scope/{}{path}", self.base, escape(&self.scope));
+        let url = format!("{}/v1{path}", self.base);
         let mut request = self
             .client
             .request(method, url)
@@ -284,8 +257,12 @@ impl Api {
             .await
     }
 
+    fn scoped(&self, path: &str) -> String {
+        format!("{path}?scope={}", escape(&self.scope))
+    }
+
     pub async fn sessions(&self) -> Answer<Vec<Session>> {
-        let value = self.get("/sessions").await?;
+        let value = self.get(&self.scoped("/sessions")).await?;
         Ok(list(&value, "sessions").iter().map(session).collect())
     }
 
@@ -303,54 +280,46 @@ impl Api {
             .and_then(|next| u64::try_from(next).ok())
             .unwrap_or(last)
             .max(last);
-        Ok(Page {
-            events,
-            next,
-            status: text(&value, &["status"]),
-        })
+        Ok(Page { events, next })
     }
 
-    pub async fn create(&self, harness: &str, prompt: &str) -> Answer<Session> {
+    pub async fn create(&self, harness: &str) -> Answer<Session> {
         let value = self
-            .post("/sessions", json!({ "harness": harness, "prompt": prompt }))
+            .post(
+                "/sessions",
+                json!({ "scope": self.scope, "harness": harness }),
+            )
             .await?;
         let mut created = session(&value);
         if created.backend.is_empty() {
             harness.clone_into(&mut created.backend);
         }
-        created.state = "running".to_owned();
+        if created.id.is_empty() {
+            return Err(ApiError::Decode("no session id".to_owned()));
+        }
         Ok(created)
     }
 
-    pub async fn send(&self, id: &str, prompt: &str) -> Answer<()> {
-        let path = format!("/sessions/{}/messages", escape(id));
-        self.post(&path, json!({ "prompt": prompt }))
-            .await
-            .map(drop)
+    pub async fn send(&self, id: &str, prompt: &str) -> Answer<u64> {
+        let path = format!("/sessions/{}/prompt", escape(id));
+        let value = self.post(&path, json!({ "prompt": prompt })).await?;
+        Ok(count(&value, "turn"))
     }
 
     pub async fn cancel(&self, id: &str) -> Answer<bool> {
         let path = format!("/sessions/{}/cancel", escape(id));
-        let value = self.post(&path, json!({})).await?;
-        Ok(value.get("cancelled").and_then(Value::as_bool) == Some(true))
+        let value = self.call(Method::POST, &path, None, Duration::ZERO).await?;
+        Ok(!list(&value, "cancelled").is_empty())
     }
 
     pub async fn automations(&self) -> Answer<Vec<Automation>> {
-        let value = self.get("/automations").await?;
+        let value = self.get(&self.scoped("/automations")).await?;
         Ok(list(&value, "automations").iter().map(automation).collect())
     }
 
-    pub async fn runs(&self, id: &str) -> Answer<Vec<Run>> {
-        let value = self
-            .get(&format!("/automations/{}/runs", escape(id)))
-            .await?;
-        Ok(list(&value, "runs").iter().map(run).collect())
-    }
-
-    pub async fn automation_action(&self, id: &str, action: &str) -> Answer<Option<String>> {
-        let path = format!("/automations/{}/{action}", escape(id));
-        let value = self.post(&path, json!({})).await?;
-        let session = text(&value, &["session"]);
-        Ok((!session.is_empty()).then_some(session))
+    pub async fn run(&self, id: &str) -> Answer<(String, u64)> {
+        let path = format!("/automations/{}/run", escape(id));
+        let value = self.call(Method::POST, &path, None, Duration::ZERO).await?;
+        Ok((text(&value, &["session"]), count(&value, "turn")))
     }
 }

@@ -14,9 +14,9 @@ use nanocode_tui::theme::Theme;
 use nanocode_tui::transcript::{CellKind, NoticeLevel, Transcript};
 use nanocode_tui::ui::text::Line;
 
-use crate::api::{Answer, Api, ApiError, Automation, Event, Page, Run, Session, WAIT_MS};
+use crate::api::{Answer, Api, ApiError, Automation, Event, Page, Session, WAIT_MS};
 use crate::config;
-use crate::model::{Log, needs_you, running};
+use crate::model::{Log, needs_you, running, title_of};
 
 pub const BACKENDS: [&str; 2] = ["claude", "codex"];
 const HOME_STALE: Duration = Duration::from_secs(30);
@@ -35,12 +35,11 @@ pub enum Msg {
     Events(u64, Page),
     Link(u64, Link),
     Created(u64, Answer<Session>),
-    Sent(u64, Answer<()>),
+    Sent(u64, Answer<u64>),
     Interrupted(u64, Answer<bool>),
-    Preview(String, i64, Answer<Page>),
+    Preview(String, u64, Answer<Page>),
     Automations(Answer<Vec<Automation>>),
-    Runs(String, Answer<Vec<Run>>),
-    Acted(String, &'static str, Answer<Option<String>>),
+    Ran(Answer<(String, u64)>),
     SignedIn(String, Answer<Vec<Session>>),
 }
 
@@ -108,7 +107,7 @@ pub const SECTIONS: [&str; 3] = ["Running", "Needs you", "Recent"];
 
 pub struct Previewed {
     pub id: String,
-    pub updated: i64,
+    pub version: u64,
     pub transcript: Transcript,
     events: Vec<Event>,
 }
@@ -128,15 +127,10 @@ pub struct Home {
     pub preview: bool,
     pub previewed: Option<Previewed>,
     pub preview_loading: bool,
-    pub preview_wanted: Option<(String, i64)>,
+    pub preview_wanted: Option<(String, u64)>,
     pub automations: Option<Vec<Automation>>,
     pub automations_loading: bool,
     pub automation: usize,
-    pub runs: BTreeMap<String, Vec<Run>>,
-    pub runs_loading: Option<String>,
-    pub runs_wanted: Option<String>,
-    pub runs_focus: bool,
-    pub run: usize,
 }
 
 pub enum Overlay {
@@ -190,8 +184,9 @@ fn section(session: &Session) -> usize {
 
 pub fn short(id: &str) -> &str {
     id.char_indices()
-        .nth(SHORT_ID)
-        .map_or(id, |(end, _)| &id[..end])
+        .rev()
+        .nth(SHORT_ID - 1)
+        .map_or(id, |(start, _)| &id[start..])
 }
 
 fn pressed(key: &KeyEvent, code: KeyCode) -> bool {
@@ -286,11 +281,6 @@ impl App {
                 automations: None,
                 automations_loading: false,
                 automation: 0,
-                runs: BTreeMap::new(),
-                runs_loading: None,
-                runs_wanted: None,
-                runs_focus: false,
-                run: 0,
             },
             tabs: Vec::new(),
             active: None,
@@ -420,7 +410,7 @@ impl App {
             if bucket.is_empty() {
                 continue;
             }
-            bucket.sort_by(|a, b| sessions[*b].updated_ms.cmp(&sessions[*a].updated_ms));
+            bucket.sort_by(|a, b| sessions[*b].created_ms.cmp(&sessions[*a].created_ms));
             rows.push(Row::Header(index, bucket.len()));
             rows.extend(bucket.iter().map(|index| Row::Session(*index)));
         }
@@ -507,10 +497,10 @@ impl App {
         let Some(session) = self.selected_session() else {
             return;
         };
-        let want = (session.id.clone(), session.updated_ms);
+        let want = (session.id.clone(), session.events);
         if let Some(previewed) = &self.home.previewed
             && previewed.id == want.0
-            && previewed.updated == want.1
+            && previewed.version == want.1
         {
             return;
         }
@@ -536,9 +526,10 @@ impl App {
         }
         let key = self.next_key;
         self.next_key += 1;
-        let seed = self.home.previewed.as_ref().filter(|previewed| {
-            previewed.id == session.id && previewed.updated == session.updated_ms
-        });
+        let seed =
+            self.home.previewed.as_ref().filter(|previewed| {
+                previewed.id == session.id && previewed.version == session.events
+            });
         let mut tab = Tab::new(key, session);
         if let Some(previewed) = seed {
             for event in &previewed.events {
@@ -633,6 +624,7 @@ impl App {
         };
         let state = tab.state().to_owned();
         let title = tab.log.title.clone();
+        let seen = tab.log.cursor;
         if let Some(title) = &title {
             self.titles.insert(id.clone(), title.clone());
         }
@@ -653,7 +645,7 @@ impl App {
         if let Some(title) = title {
             session.title = title;
         }
-        session.updated_ms = now_ms();
+        session.events = session.events.max(seen);
         if moved || self.active.is_some() {
             self.rebuild_rows();
         }
@@ -676,15 +668,15 @@ impl App {
         let key = tab.key;
         match tab.id.clone() {
             None => {
+                tab.log.said(&text);
+                tab.queued.push_back(text);
                 if tab.sending {
-                    tab.queued.push_back(text);
                     return;
                 }
                 tab.sending = true;
-                tab.log.said(&text);
                 tab.log.turn_started = Some(Instant::now());
                 let backend = BACKENDS[tab.backend];
-                self.task(async move { Msg::Created(key, api.create(backend, &text).await) });
+                self.task(async move { Msg::Created(key, api.create(backend).await) });
             }
             Some(id) => {
                 tab.log.said(&text);
@@ -789,41 +781,44 @@ impl App {
             .and_then(|list| list.get(self.home.automation))
     }
 
-    fn load_runs(&mut self, force: bool) {
+    fn run_now(&mut self) {
         let Some(id) = self
             .selected_automation()
             .map(|automation| automation.id.clone())
         else {
             return;
         };
-        if !force && self.home.runs.contains_key(&id) {
-            return;
-        }
-        if self.home.runs_loading.is_some() {
-            self.home.runs_wanted = Some(id);
-            return;
-        }
-        self.home.runs_loading = Some(id.clone());
         let api = self.api.clone();
-        self.task(async move {
-            let answer = api.runs(&id).await;
-            Msg::Runs(id, answer)
-        });
+        self.say("run…", false);
+        self.task(async move { Msg::Ran(api.run(&id).await) });
     }
 
-    fn act(&mut self, action: &'static str) {
-        let Some(id) = self
+    fn open_automation(&mut self) {
+        let Some((id, prompt)) = self
             .selected_automation()
-            .map(|automation| automation.id.clone())
+            .map(|automation| (automation.session.clone(), automation.prompt.clone()))
         else {
             return;
         };
-        let api = self.api.clone();
-        self.say(format!("{action}…"), false);
-        self.task(async move {
-            let answer = api.automation_action(&id, action).await;
-            Msg::Acted(id, action, answer)
+        if id.is_empty() {
+            self.say("this automation has no session", true);
+            return;
+        }
+        let known = self
+            .home
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .cloned();
+        let mut session = known.unwrap_or(Session {
+            id: id.clone(),
+            ..Session::default()
         });
+        if session.title.is_empty() {
+            session.title = title_of(&prompt);
+            self.titles.insert(id, session.title.clone());
+        }
+        self.open(session);
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -854,7 +849,7 @@ impl App {
                 };
                 let tab = &mut self.tabs[index];
                 let first = !matches!(tab.load, Load::Ready);
-                let mut changed = tab.log.status(&page.status);
+                let mut changed = false;
                 for event in &page.events {
                     changed |= tab.log.apply(event);
                 }
@@ -914,8 +909,8 @@ impl App {
                             .any(|known| known.id == session.id)
                         {
                             let mut listed = session;
-                            if listed.updated_ms == 0 {
-                                listed.updated_ms = now_ms();
+                            if listed.created_ms == 0 {
+                                listed.created_ms = now_ms();
                             }
                             self.home.sessions.push(listed);
                             self.rebuild_rows();
@@ -930,6 +925,7 @@ impl App {
                     Err(error) => {
                         let tab = &mut self.tabs[index];
                         tab.log.turn_started = None;
+                        tab.queued.clear();
                         tab.log
                             .notice(NoticeLevel::Error, format!("not started: {error}"));
                         self.failed("create session", &error);
@@ -942,7 +938,7 @@ impl App {
                 };
                 self.tabs[index].sending = false;
                 match answer {
-                    Ok(()) => self.send_next(index),
+                    Ok(_) => self.send_next(index),
                     Err(error) => {
                         let tab = &mut self.tabs[index];
                         let dropped = tab.queued.len();
@@ -966,7 +962,7 @@ impl App {
                     Err(error) => self.failed("stop", &error),
                 }
             }
-            Msg::Preview(id, updated, answer) => {
+            Msg::Preview(id, version, answer) => {
                 self.home.preview_loading = false;
                 match answer {
                     Ok(page) => {
@@ -981,7 +977,7 @@ impl App {
                         }
                         self.home.previewed = Some(Previewed {
                             id,
-                            updated,
+                            version,
                             transcript: log.transcript,
                             events: page.events,
                         });
@@ -999,7 +995,6 @@ impl App {
                         self.home.automation =
                             self.home.automation.min(list.len().saturating_sub(1));
                         self.home.automations = Some(list);
-                        self.load_runs(false);
                     }
                     Err(error) => {
                         self.home.automations.get_or_insert_with(Vec::new);
@@ -1007,60 +1002,26 @@ impl App {
                     }
                 }
             }
-            Msg::Runs(id, answer) => {
-                self.home.runs_loading = None;
-                match answer {
-                    Ok(runs) => {
-                        self.home.runs.insert(id, runs);
-                    }
-                    Err(error) => self.failed("runs", &error),
-                }
-                if let Some(wanted) = self.home.runs_wanted.take()
-                    && self
-                        .selected_automation()
-                        .is_some_and(|automation| automation.id == wanted)
-                {
-                    self.load_runs(false);
-                }
-            }
-            Msg::Acted(id, action, answer) => match answer {
-                Ok(session) => {
-                    if let Some(automation) = self
+            Msg::Ran(answer) => match answer {
+                Ok((session, turn)) => {
+                    if let Some(listed) = self
                         .home
-                        .automations
-                        .as_mut()
-                        .and_then(|list| list.iter_mut().find(|automation| automation.id == id))
+                        .sessions
+                        .iter_mut()
+                        .find(|listed| listed.id == session && !running(&listed.state))
                     {
-                        match action {
-                            "pause" => automation.paused = true,
-                            "resume" => automation.paused = false,
-                            _ => {}
-                        }
+                        listed.state = "queued".to_owned();
+                        self.rebuild_rows();
                     }
-                    if action == "run" {
-                        let run = Run {
-                            at_ms: now_ms(),
-                            trigger: "manual".to_owned(),
-                            status: "running".to_owned(),
-                            session: session.clone(),
-                        };
-                        self.home.runs.entry(id).or_default().insert(0, run);
-                        self.home.run = 0;
-                        match session {
-                            Some(session) => self.say(
-                                format!(
-                                    "run started: session {}, enter on it opens it",
-                                    short(&session)
-                                ),
-                                false,
-                            ),
-                            None => self.say("run started", false),
-                        }
-                    } else {
-                        self.say(format!("{action}: done"), false);
-                    }
+                    self.say(
+                        format!(
+                            "queued turn {turn} in session {}, enter opens it",
+                            short(&session)
+                        ),
+                        false,
+                    );
                 }
-                Err(error) => self.failed(action, &error),
+                Err(error) => self.failed("run", &error),
             },
             Msg::SignedIn(token, answer) => match answer {
                 Ok(sessions) => {
@@ -1335,39 +1296,6 @@ impl App {
 
     fn automation_key(&mut self, key: KeyEvent, chord: Option<char>) {
         let count = self.home.automations.as_ref().map_or(0, Vec::len);
-        if self.home.runs_focus {
-            let runs = self
-                .selected_automation()
-                .and_then(|automation| self.home.runs.get(&automation.id))
-                .cloned()
-                .unwrap_or_default();
-            match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.home.run = (self.home.run + 1).min(runs.len().saturating_sub(1));
-                }
-                KeyCode::Char('k') | KeyCode::Up => self.home.run = self.home.run.saturating_sub(1),
-                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => self.home.runs_focus = false,
-                KeyCode::Enter | KeyCode::Char('o') => {
-                    match runs.get(self.home.run).and_then(|run| run.session.clone()) {
-                        Some(id) => {
-                            let known = self
-                                .home
-                                .sessions
-                                .iter()
-                                .find(|session| session.id == id)
-                                .cloned();
-                            self.open(known.unwrap_or(Session {
-                                id,
-                                ..Session::default()
-                            }));
-                        }
-                        None => self.say("this run has no session", true),
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
         let before = self.home.automation;
         match (key.code, chord) {
             (KeyCode::Char('j') | KeyCode::Down, _) => {
@@ -1381,33 +1309,12 @@ impl App {
                 self.chord = None;
                 self.home.automation = count.saturating_sub(1);
             }
-            (KeyCode::Enter | KeyCode::Char('o') | KeyCode::Right, _) => {
-                self.home.runs_focus = true;
-                self.home.run = 0;
-                self.load_runs(false);
-            }
-            (KeyCode::Char('p'), _) => {
-                let paused = self
-                    .selected_automation()
-                    .is_some_and(|automation| automation.paused);
-                self.act(if paused { "resume" } else { "pause" });
-            }
+            (KeyCode::Enter | KeyCode::Char('o') | KeyCode::Right, _) => self.open_automation(),
             (KeyCode::Char('r'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.automations();
-                if let Some(id) = self
-                    .selected_automation()
-                    .map(|automation| automation.id.clone())
-                {
-                    self.home.runs.remove(&id);
-                }
-                self.load_runs(true);
             }
-            (KeyCode::Char('r'), _) => self.act("run"),
+            (KeyCode::Char('r'), _) => self.run_now(),
             _ => {}
-        }
-        if self.home.automation != before {
-            self.home.run = 0;
-            self.load_runs(false);
         }
     }
 
@@ -1543,7 +1450,6 @@ async fn stream(
     if live && tx.send(Msg::Link(key, Link::Live)).is_err() {
         return;
     }
-    let mut status = String::new();
     loop {
         match api.events(&id, after, wait).await {
             Ok(page) => {
@@ -1556,11 +1462,15 @@ async fn stream(
                     }
                 }
                 after = page.next;
-                if (page.events.is_empty() && page.status == status) && after > 0 {
+                if page.events.is_empty() && after > 0 {
                     continue;
                 }
-                status.clone_from(&page.status);
-                let batch = !page.events.is_empty() && page.status == "running";
+                let batch = page.events.last().is_some_and(|event| {
+                    !matches!(
+                        event.kind.as_str(),
+                        "turn.done" | "turn.failed" | "turn.cancelled" | "session.idle"
+                    )
+                });
                 if tx.send(Msg::Events(key, page)).is_err() {
                     return;
                 }

@@ -8,8 +8,9 @@ use nanocode_tui::ui::style::{Color, Modifier, Style};
 use nanocode_tui::ui::text::{Line, Span};
 use nanocode_tui::unicode::char_width;
 
+use crate::api::Automation;
 use crate::app::{App, BACKENDS, Link, Load, Mode, Overlay, Pane, Row, SECTIONS, Tab, now_ms};
-use crate::model::{needs_you, running};
+use crate::model::{needs_you, running, title_of};
 
 const TAB_TITLE_WIDTH: usize = 24;
 const COMPOSER_SHARE: u16 = 3;
@@ -25,7 +26,7 @@ const HELP: [(&str, &str); 21] = [
     ("/", "filter by title"),
     (
         "tab",
-        "sessions or automations (p pause/resume, r run now, enter runs)",
+        "sessions or automations (enter opens its session, r runs it now)",
     ),
     ("ctrl+r", "reload"),
     (
@@ -352,7 +353,7 @@ fn sessions(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join(" · ");
-                let meta = format!("{meta}  {:>3}", age(session.updated_ms));
+                let meta = format!("{meta}  {:>3}", age(session.created_ms));
                 let meta_width = u16::try_from(width(&meta)).unwrap_or(0);
                 let title_room = list.right().saturating_sub(x + 2 + meta_width + 2);
                 let untitled;
@@ -457,25 +458,15 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
         let y = list.y + u16::try_from(offset - first).unwrap_or(0);
         let selected = offset == app.home.automation;
         if selected {
-            let marker = if app.home.runs_focus {
-                muted
-            } else {
-                Style::new().fg(app.theme.accent())
-            };
-            paint.text(list.x, y, "▌", 1, marker);
+            paint.text(list.x, y, "▌", 1, Style::new().fg(app.theme.accent()));
         }
-        let (state, color) = if automation.paused {
-            ("paused", Color::Yellow)
+        let cron = if automation.cron.is_empty() {
+            "webhook"
         } else {
-            ("active", Color::Green)
+            automation.cron.as_str()
         };
-        let x = paint.text(list.x + 2, y, state, 6, Style::new().fg(color));
-        let schedule = clip(&automation.schedule, 18);
-        let right = format!(
-            "{schedule}  {} {}",
-            automation.last,
-            automation.last_ms.map(age).unwrap_or_default()
-        );
+        let x = paint.text(list.x + 2, y, &clip(cron, 12), 12, muted);
+        let right = next_run(automation).unwrap_or_default();
         let right_width = u16::try_from(width(&right)).unwrap_or(0);
         let room = list.right().saturating_sub(x + 1 + right_width + 2);
         let style = if selected {
@@ -488,7 +479,7 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
         paint.text(
             x + 1,
             y,
-            &clip(&automation.name, usize::from(room)),
+            &clip(&title_of(&automation.prompt), usize::from(room)),
             room,
             style,
         );
@@ -504,81 +495,59 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
     let Some(automation) = app.selected_automation() else {
         return;
     };
+    let text = Style::new().fg(app.theme.text());
     let mut y = side.y;
-    paint.text(
-        side.x + 1,
-        y,
-        &format!("Runs of {}", automation.name),
-        side.width,
-        Style::new()
-            .fg(app.theme.text())
-            .add_modifier(Modifier::BOLD),
-    );
+    let mut facts = vec![schedule(automation)];
+    facts.extend(next_run(automation));
+    paint.text(side.x + 1, y, &facts.join(" · "), side.width, muted);
     y += 1;
-    let next = automation
-        .next_ms
-        .filter(|_| !automation.paused)
-        .map(|next| {
-            let minutes = (next - now_ms()).max(0) / 60_000;
-            format!("next in {minutes}m")
-        });
-    if let Some(next) = next {
-        paint.text(side.x + 1, y, &next, side.width, muted);
+    let known = app
+        .home
+        .sessions
+        .iter()
+        .find(|session| session.id == automation.session);
+    let session = match known {
+        Some(session) => format!(
+            "session {} · {} · {} turn{}",
+            crate::app::short(&automation.session),
+            if session.state.is_empty() {
+                "idle"
+            } else {
+                session.state.as_str()
+            },
+            session.turns,
+            if session.turns == 1 { "" } else { "s" }
+        ),
+        None => format!("session {}", crate::app::short(&automation.session)),
+    };
+    paint.text(side.x + 1, y, &session, side.width, muted);
+    y += 2;
+    let room = usize::from(side.width.saturating_sub(2));
+    for line in automation.prompt.lines() {
+        if y >= side.bottom() {
+            break;
+        }
+        paint.text(side.x + 1, y, &clip(line, room), side.width, text);
         y += 1;
     }
-    y += 1;
-    match app.home.runs.get(&automation.id) {
-        None => {
-            paint.text(side.x + 1, y, "loading runs…", side.width, muted);
-        }
-        Some(runs) if runs.is_empty() => {
-            paint.text(
-                side.x + 1,
-                y,
-                "no runs yet: r runs it now",
-                side.width,
-                muted,
-            );
-        }
-        Some(runs) => {
-            let room = usize::from(side.bottom().saturating_sub(y));
-            let first = (app.home.run + 1).saturating_sub(room);
-            for (index, run) in runs.iter().enumerate().skip(first).take(room) {
-                if app.home.runs_focus && index == app.home.run {
-                    paint.text(side.x, y, "▌", 1, Style::new().fg(app.theme.accent()));
-                }
-                let color = match run.status.as_str() {
-                    "failed" | "error" => Color::Red,
-                    "running" | "queued" | "started" => app.theme.accent(),
-                    _ => Color::Green,
-                };
-                let x = paint.text(
-                    side.x + 2,
-                    y,
-                    &format!("{:>4} {:<7} ", age(run.at_ms), clip(&run.trigger, 7)),
-                    side.width,
-                    muted,
-                );
-                let x = paint.text(
-                    x,
-                    y,
-                    &clip(&run.status, 10),
-                    side.right().saturating_sub(x),
-                    Style::new().fg(color),
-                );
-                if let Some(session) = &run.session {
-                    paint.text(
-                        x + 1,
-                        y,
-                        &format!("→ {}", clip(session, 24)),
-                        side.right().saturating_sub(x + 1),
-                        muted,
-                    );
-                }
-                y += 1;
-            }
-        }
+}
+
+fn schedule(automation: &Automation) -> String {
+    if automation.cron.is_empty() {
+        "webhook only".to_owned()
+    } else {
+        format!("{} UTC", automation.cron)
     }
+}
+
+fn next_run(automation: &Automation) -> Option<String> {
+    if automation.cron.is_empty() {
+        return None;
+    }
+    automation.next_ms.map(|next| {
+        let minutes = (next - now_ms()).max(0) / 60_000;
+        format!("next in {minutes}m")
+    })
 }
 
 fn thread(app: &mut App, index: usize, paint: &mut Paint<'_, '_>, area: Rect) -> Option<Position> {
@@ -825,11 +794,8 @@ fn hints(app: &App, paint: &mut Paint<'_, '_>, area: Rect) {
     }
     let text = match app.tab() {
         None if app.home.filtering => "type to filter · enter keeps it · esc clears",
-        None if app.home.pane == Pane::Automations && app.home.runs_focus => {
-            "j/k runs · enter opens the run's session · esc back"
-        }
         None if app.home.pane == Pane::Automations => {
-            "j/k move · enter runs · p pause/resume · r run now · ctrl+r reload · tab sessions · ? help"
+            "j/k move · enter opens its session · r run now · ctrl+r reload · tab sessions · ? help"
         }
         None => {
             "j/k move · enter open · n new · p preview · v review · / filter · tab automations · ? help · q quit"

@@ -118,7 +118,7 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata   
 
 ## Terminal client
 
-`bin/nanocloud-tui` is a terminal client for a scope's agent sessions and automations, built on `nanocode-tui` and `nanocode-http`.
+`bin/nanocloud-tui` is a terminal client for a scope's agent sessions and automations (the `/v1` API that `platform=1` serves), built on `nanocode-tui` and `nanocode-http`.
 
 ```sh
 cargo build --release -p nanocloud-tui
@@ -128,20 +128,20 @@ target/release/nanocloud-tui login     # check the server and scope and save the
 
 The server comes from `--url`, `NANOCLOUD_URL`, the address saved by `login`, then `http://127.0.0.1:8080`; the scope from `--scope`, `NANOCLOUD_SCOPE`, the saved scope, then `default`; a bearer token, for a server behind an auth proxy, from `NANOCLOUD_TOKEN` or the saved token (`l` on the home screen sets one).
 
-Home lists sessions as Running, Needs you and Recent, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); `tab` switches to automations, where `p` pauses or resumes, `r` runs one now and `enter` lists its runs and opens a run's session. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a message (queued as the next turn while one runs), `esc` twice cancels the running turn, `v` or `/review` shows the files the agent's edit tools changed (Claude `Edit`/`MultiEdit`/`Write` and Codex `apply_patch` calls that did not fail) as diffs, and `?` lists every key.
+Home lists sessions as Running (queued or started) and Recent, newest first, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); a session whose turn failed while you watched it shows under Needs you. `tab` switches to automations, with each one's schedule, next run, prompt and session: `enter` opens its session and `r` runs it now. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a prompt (queued as the next turn while one runs), `esc` twice cancels the running and queued turns, `v` or `/review` shows as diffs the `apply_patch` patches the agent ran through `sandbox_shell` (and Claude `Edit`/`MultiEdit`/`Write` calls) that did not fail, and `?` lists every key. A turn shows its prompt when `turn.started` carries one, and a `turn N` divider otherwise; the title is the first prompt line.
 
 Every request counts against the server, so the client asks only for what the screen needs and shows the running count in its header:
 
 | Action | Requests |
 | --- | --- |
-| start | 1 `GET sessions` (automations load when their tab opens: 1 list and 1 runs page) |
-| preview | 1 `GET events?after=0&wait_ms=0`, cached until the session's `updated_ms` changes |
+| start | 1 `GET /v1/sessions?scope=` (automations load when their tab opens: 1 `GET /v1/automations?scope=`) |
+| preview | 1 `GET events?after=0&wait_ms=0`, cached until the session's `events` count changes |
 | open a session | 1 long poll; a previewed session reuses its preview and starts waiting at its cursor |
 | live tab | 1 `GET events?after=N&wait_ms=20000` in flight, so an idle tab costs 3 a minute; while a turn streams, each answer is followed by a 250 ms pause so events arrive in batches |
-| new session, send, cancel | 1 each |
+| new session | 2: `POST /v1/sessions`, then `POST prompt` |
+| send, cancel, run now | 1 each, applied locally without reloading the list |
 | review | 0, built from the events the tab already has |
-| pause, resume, run now | 1 each, applied locally without reloading the list |
-| back home | 1 `GET sessions` when the list is older than 30 s |
+| back home | 1 `GET /v1/sessions` when the list is older than 30 s |
 
 Failed polls retry after 1 s, doubling to 30 s; 401 or 403 asks for a token, and 404 closes the stream.
 
