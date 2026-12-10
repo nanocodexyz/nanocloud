@@ -77,6 +77,16 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --create-namespace      
 helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata          # kata VMs
 ```
 
-`deploy/kind/e2e.sh [sandboxless|kata]` builds both images, installs the chart on kind, checks a run, its replay and file persistence, then runs a hard kill drill and a SIGTERM drill with `nanocloud drive` and fails on any lost, duplicated or mismatched acknowledged write. On kind, kata mode maps the `kata` RuntimeClass to runc unless `REAL_KATA=1`.
+`deploy/kind/e2e.sh [sandboxless|kata]` builds both images, installs the chart on kind, checks a run, its replay and file persistence, then runs a hard kill drill and a SIGTERM drill with `nanocloud drive` and fails on any lost, duplicated or mismatched acknowledged write. On kind, kata mode maps the `kata` RuntimeClass to runc unless `REAL_KATA=1`, which installs kata-deploy (`KATA_VERSION`) on the kind node and runs hands as kata VMs under `RUNTIME_CLASS` (default `kata-qemu`); it needs `/dev/kvm` and the `vhost_vsock` module on the host. `CLUSTER`, `TAG`, `PORT` and `OUT` pick the kind cluster, image tag, local port and log prefix, so several runs can share one machine.
+
+## CI and releases
+
+[CI](.github/workflows/ci.yml) runs on GitHub-hosted runners for every push to master and every pull request: the lockfile check (no registry packages), `cargo fmt`, `clippy -D warnings` and `cargo build --locked --release`, `helm lint` in both hand modes, and `deploy/kind/e2e.sh` for sandboxless hands and for kata hands as real VMs on the runner's KVM. The e2e jobs build the images from the CI binary (`--build-arg BIN=bin-prebuilt --build-context prebuilt=<dir>`); a plain `docker build` compiles from source.
+
+To release, set the same version in `Cargo.toml`, `charts/nanocloud/Chart.yaml` (`version` and `appVersion`), land it on master and push the tag `vX.Y.Z`. [The release workflow](.github/workflows/release.yml) builds `linux/amd64` and `linux/arm64` images with provenance and SBOM attestations, pushes `ghcr.io/nanocodexyz/nanocloud:X.Y.Z` and `ghcr.io/nanocodexyz/nanocloud-hand:X.Y.Z` (and `latest` unless the version has a pre-release suffix), pushes the chart to `oci://ghcr.io/nanocodexyz/charts/nanocloud`, and creates a GitHub release with the packaged chart. Running it by hand (`workflow_dispatch`) builds everything without pushing.
+
+```sh
+helm install nc oci://ghcr.io/nanocodexyz/charts/nanocloud --version X.Y.Z -n nanocloud --create-namespace
+```
 
 Every setting is a `key=value` argument or a `NANOCLOUD_<KEY>` environment variable; `nanocloud` with no arguments prints them all.

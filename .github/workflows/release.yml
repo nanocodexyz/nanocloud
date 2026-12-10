@@ -1,0 +1,154 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SHIPPY_REMOTE_BUILD: "0"
+  HELM_VERSION: v4.3.3
+  HELM_SHA256: 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+  REGISTRY: ghcr.io/nanocodexyz
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      push: ${{ steps.version.outputs.push }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          chart=$(sed -n 's/^version: *//p' charts/nanocloud/Chart.yaml)
+          app=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' charts/nanocloud/Chart.yaml)
+          crate=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+            push=true
+          else
+            version=$chart
+            push=false
+          fi
+          for v in "$chart" "$app" "$crate"; do
+            if [ "$v" != "$version" ]; then
+              echo "::error::release $version needs Chart.yaml version, appVersion and the workspace version to match (chart $chart, app $app, crate $crate)"
+              exit 1
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "push=$push" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, hand]
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PUSH: ${{ needs.version.outputs.push }}
+      IMAGE: ${{ matrix.target == 'api' && 'nanocloud' || 'nanocloud-hand' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Builder
+        run: docker buildx create --name release --driver docker-container --use
+      - name: Log in to ghcr.io
+        if: env.PUSH == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build ${{ matrix.target }}
+        run: |
+          arch=$(docker version --format '{{.Server.Arch}}')
+          echo "ARCH=$arch" >> "$GITHUB_ENV"
+          docker buildx build . --target "$TARGET" --platform "linux/$arch" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --label org.opencontainers.image.licenses=UNLICENSED \
+            --provenance=mode=max --sbom=true \
+            --output "type=image,name=$REGISTRY/$IMAGE,push-by-digest=true,name-canonical=true,push=$PUSH" \
+            --metadata-file metadata.json
+          mkdir -p digests
+          jq -r '."containerimage.digest"' metadata.json > "digests/$IMAGE-$arch"
+          cat "digests/$IMAGE-$arch"
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ env.IMAGE }}-${{ env.ARCH }}
+          path: digests
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PUSH: ${{ needs.version.outputs.push }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Install helm
+        run: deploy/ci/tools.sh helm
+      - name: Package chart
+        run: |
+          helm lint charts/nanocloud
+          helm package charts/nanocloud --version "$VERSION" --app-version "$VERSION" -d dist
+          ls -l digests dist
+      - name: Log in to ghcr.io
+        if: env.PUSH == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Push image manifests
+        if: env.PUSH == 'true'
+        run: |
+          for image in nanocloud nanocloud-hand; do
+            tags=(-t "$REGISTRY/$image:$VERSION")
+            case $VERSION in *-*) ;; *) tags+=(-t "$REGISTRY/$image:latest") ;; esac
+            refs=()
+            for f in "digests/$image"-*; do refs+=("$REGISTRY/$image@$(cat "$f")"); done
+            docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+            docker buildx imagetools inspect "$REGISTRY/$image:$VERSION"
+          done
+      - name: Push chart
+        if: env.PUSH == 'true'
+        run: helm push "dist/nanocloud-$VERSION.tgz" "oci://$REGISTRY/charts"
+      - name: GitHub release
+        if: env.PUSH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          prerelease=()
+          case $VERSION in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "dist/nanocloud-$VERSION.tgz" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${prerelease[@]}"
