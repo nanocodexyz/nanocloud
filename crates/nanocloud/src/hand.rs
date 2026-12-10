@@ -1,6 +1,14 @@
 use std::{
+    ffi::c_int,
     io::Read,
-    os::unix::process::ExitStatusExt,
+    net::Shutdown,
+    os::{
+        fd::OwnedFd,
+        unix::{
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -20,6 +28,11 @@ const SHELL: &str = "/bin/sh";
 const TIMEOUT: &str = "timeout";
 const EXIT_SPAWN: i64 = 127;
 const IDLE_MS: u64 = 60_000;
+const SIGKILL: c_int = 9;
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: c_int) -> c_int;
+}
 
 pub struct Settings {
     pub listen: String,
@@ -146,25 +159,33 @@ fn seconds(ms: u64) -> String {
 }
 
 fn execute(root: &PathBuf, script: &str, run_ms: u64, capture: usize) -> (i64, Vec<u8>) {
-    let Ok((mut reader, writer)) = std::io::pipe() else {
-        return (EXIT_SPAWN, b"pipe failed".to_vec());
+    let Ok((mut reader, writer)) = UnixStream::pair() else {
+        return (EXIT_SPAWN, b"socketpair failed".to_vec());
     };
-    let Ok(errors) = writer.try_clone() else {
-        return (EXIT_SPAWN, b"pipe failed".to_vec());
+    let (Ok(errors), Ok(closer)) = (writer.try_clone(), reader.try_clone()) else {
+        return (EXIT_SPAWN, b"socketpair failed".to_vec());
     };
     let spawned = Command::new(TIMEOUT)
         .args(["-k", KILL_AFTER_S, &seconds(run_ms), SHELL, "-c", script])
         .current_dir(root)
         .env("HOME", root)
         .env("PWD", root)
+        .process_group(0)
         .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(errors)
+        .stdout(OwnedFd::from(writer))
+        .stderr(OwnedFd::from(errors))
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => return (EXIT_SPAWN, error.to_string().into_bytes()),
     };
+    let group = -i32::try_from(child.id()).expect("a pid fits pid_t");
+    let waiter = std::thread::spawn(move || {
+        let waited = child.wait();
+        unsafe { kill(group, SIGKILL) };
+        drop(closer.shutdown(Shutdown::Read));
+        waited
+    });
     let mut captured = Vec::with_capacity(capture);
     let mut chunk = vec![0; READ_CHUNK_BYTES];
     loop {
@@ -180,7 +201,7 @@ fn execute(root: &PathBuf, script: &str, run_ms: u64, capture: usize) -> (i64, V
         captured.len() <= capture,
         "captured output stays within its budget"
     );
-    let exit = match child.wait() {
+    let exit = match waiter.join().expect("the run waiter does not panic") {
         Ok(status) => status
             .code()
             .map_or_else(|| -i64::from(status.signal().unwrap_or(0)), i64::from),
