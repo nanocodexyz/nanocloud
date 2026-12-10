@@ -316,11 +316,20 @@ pub fn run(admin: &str, options: &Options) -> Result<(), String> {
         stop.store(true, Ordering::Relaxed);
         let sampled = sampler.await.map_err(|error| format!("sampler: {error}"))?;
         let happened = event.await.map_err(|error| format!("event: {error}"))??;
+        let answering = join_all(
+            plan.replicas
+                .iter()
+                .map(|replica| get(replica, "/admin/held", plan.retry)),
+        )
+        .await;
         let alive: Vec<String> = plan
             .replicas
             .iter()
-            .filter(|replica| !matches!(&plan.event, Some(Event::Kill { victim, .. }) if victim == *replica))
-            .cloned()
+            .zip(answering)
+            .filter(|(replica, answer)| {
+                answer.is_ok() && !matches!(&plan.event, Some(Event::Kill { victim, .. }) if victim == *replica)
+            })
+            .map(|(replica, _)| replica.clone())
             .collect();
         tally.adversarial = adversarial;
         let verified = verify(&plan, &tally.acks, &alive).await;
@@ -580,9 +589,9 @@ async fn call(
 ) -> Result<Response, String> {
     let replicas = plan.replicas.len();
     if conn.is_none() {
-        match Conn::connect(&plan.replicas[*target], pool()).await {
-            Ok(connected) => *conn = Some(connected),
-            Err(_) => {
+        match timeout(plan.retry, Conn::connect(&plan.replicas[*target], pool())).await {
+            Ok(Ok(connected)) => *conn = Some(connected),
+            _ => {
                 *target = (*target + 1) % replicas;
                 return Err("connect".to_owned());
             }
@@ -682,9 +691,9 @@ async fn run_adversary(plan: Arc<Plan>, index: u64, until: Instant) -> Adversari
         adversarial.runs += 1;
         let begun = Instant::now();
         if conn.is_none() {
-            match Conn::connect(&plan.replicas[target], pool()).await {
-                Ok(connected) => conn = Some(connected),
-                Err(_) => target = (target + 1) % replicas,
+            match timeout(plan.retry, Conn::connect(&plan.replicas[target], pool())).await {
+                Ok(Ok(connected)) => conn = Some(connected),
+                _ => target = (target + 1) % replicas,
             }
         }
         let class = match conn.as_mut() {
