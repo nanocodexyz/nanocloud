@@ -388,6 +388,7 @@ pub async fn serve(
     let listener = TcpListener::bind(settings.listen.as_str())
         .await
         .map_err(|error| format!("bind {}: {error}", settings.listen))?;
+    let listener = listening(listener, settings.connections_max)?;
     let (commands, received) = mpsc::channel(settings.queue);
     let leases = PartedLeases::new(
         Arc::clone(&stores.log),
@@ -454,6 +455,24 @@ pub async fn serve(
             }
         });
     }
+}
+
+fn listening(listener: TcpListener, backlog: usize) -> Result<TcpListener, String> {
+    unsafe extern "C" {
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    let backlog = i32::try_from(backlog)
+        .map_err(|_| format!("connections_max={backlog} does not fit a listen backlog"))?;
+    let listener = listener
+        .into_std()
+        .map_err(|error| format!("listener: {error}"))?;
+    if unsafe { listen(std::os::fd::AsRawFd::as_raw_fd(&listener), backlog) } != 0 {
+        return Err(format!(
+            "listen backlog {backlog}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    TcpListener::from_std(listener).map_err(|error| format!("listener: {error}"))
 }
 
 async fn connection(shared: Arc<Shared>, conn: Conn) {
