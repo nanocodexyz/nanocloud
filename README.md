@@ -45,7 +45,7 @@ flowchart LR
 | Runs in | the API replica, through nanocode's virtual shell (`nanocode-shell`, no processes) | one kata VM per scope: a StatefulSet `nch-<hash>` in `nanocloud-hands` running `nanocloud hand` |
 | Files | `nanocode-workspace-fs` stored in Postgres, keyed by scope, so they follow the scope across failover | a PVC mounted at `/work`, kept while the hand sleeps |
 | Start | instant | first run waits for the pod (`hand_start_ms`, 180 s) |
-| Idle | dropped from the open table after `hand_idle_ms` | scaled to 0 replicas, PVC retained |
+| Idle | dropped from the open table after `hand_idle_ms` | scaled to 0 replicas, PVC retained; the partition owner also scales down any running hand of its scopes it has not opened, such as one a crashed replica left |
 | Isolation | no network, no commands outside the virtual shell | kata VM, privileged inside the VM like Pyramid's hands, admission policy, network policies |
 
 Exit codes: 124 timeout (`run_ms`), 125 refused, 126 unanswered, 130 cancelled. At most `hands_max` hands are open per replica; the least recently used idle one is evicted first, and a busy one answers 429.

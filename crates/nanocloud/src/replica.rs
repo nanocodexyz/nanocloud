@@ -806,6 +806,11 @@ async fn reap(shared: Arc<Shared>) {
             let epoch = owned(&retired.scope);
             shared.hands.retire(retired, epoch).await;
         }
+        let swept = shared.hands.sweep(|scope| owned(scope).is_some()).await;
+        shared
+            .counters
+            .hands_retired
+            .fetch_add(swept, Ordering::Relaxed);
     }
 }
 

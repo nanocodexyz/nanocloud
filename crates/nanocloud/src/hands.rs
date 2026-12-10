@@ -451,8 +451,49 @@ impl Hands {
         if !retired.pod || owner_epoch != Some(retired.epoch) {
             return;
         }
-        let name = hand_name(&retired.scope);
-        let manifest = manifest(&pods.kata, &self.settings, &retired.scope, &name, 0);
+        self.scale_down(pods, &retired.scope).await;
+    }
+
+    pub async fn sweep(&self, owned: impl Fn(&str) -> bool) -> u64 {
+        let Backend::Kata(pods) = &self.backend else {
+            return 0;
+        };
+        let list = match pods
+            .client
+            .list(STATEFUL_SET, Some(&pods.kata.namespace))
+            .await
+        {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("nanocloud: hands list: {error}");
+                return 0;
+            }
+        };
+        let mut swept = 0;
+        for item in &list.items {
+            let metadata = &item["metadata"];
+            let (Some(name), Some(scope)) = (
+                metadata["labels"][HAND_LABEL].as_str(),
+                metadata["annotations"][SCOPE_ANNOTATION].as_str(),
+            ) else {
+                continue;
+            };
+            if item["spec"]["replicas"].as_u64() == Some(0)
+                || hand_name(scope) != name
+                || !owned(scope)
+                || self.open.read(|open| open.contains_key(scope))
+            {
+                continue;
+            }
+            self.scale_down(pods, scope).await;
+            swept += 1;
+        }
+        swept
+    }
+
+    async fn scale_down(&self, pods: &Pods, scope: &str) {
+        let name = hand_name(scope);
+        let manifest = manifest(&pods.kata, &self.settings, scope, &name, 0);
         if let Err(error) = pods
             .client
             .apply(
