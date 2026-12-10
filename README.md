@@ -71,8 +71,8 @@ target/release/nanocloud drive $DATABASE_URL replicas=127.0.0.1:8081,127.0.0.1:8
 Kubernetes:
 
 ```sh
-docker build --target api -t ghcr.io/tempoxyz/nanocloud:0.1.0 .
-docker build --target hand -t ghcr.io/tempoxyz/nanocloud-hand:0.1.0 .
+docker build --target api -t ghcr.io/nanocodexyz/nanocloud:0.1.0 .
+docker build --target hand -t ghcr.io/nanocodexyz/nanocloud-hand:0.1.0 .
 helm upgrade --install nc charts/nanocloud -n nanocloud --create-namespace            # sandboxless
 helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata          # kata VMs
 ```

@@ -3,7 +3,7 @@
 - Rust 1.97, edition 2024, one binary in `crates/nanocloud` (`migrate`, `serve`, `hand`, `drive`).
 - Build like nanocode: no comments, no doc comments, no tests in the crate; asserts for invariants, typed errors, bounded named constants, buffers allocated up front, lock-free state from `nanocode-sync`.
 - Dependencies come only from `nanocodexyz/nanocode` at one pinned rev, with `[patch.crates-io]` pointing the rest there. `Cargo.lock` must have no registry packages.
-- Checks: `cargo fmt --all --check`, `cargo clippy --locked --release --all-targets -- -D warnings`, `cargo build --locked --release`, `helm lint charts/nanocloud` (also with `--set hands.mode=kata`), `deploy/kind/e2e.sh sandboxless` and `deploy/kind/e2e.sh kata`.
+- There is no CI: run these checks by hand and push straight to master. Checks: `cargo fmt --all --check`, `cargo clippy --locked --release --all-targets -- -D warnings`, `cargo build --locked --release`, `helm lint charts/nanocloud` (also with `--set hands.mode=kata`), `deploy/kind/e2e.sh sandboxless` and `deploy/kind/e2e.sh kata`.
 - Durability changes need a drill: run `nanocloud drive` with a hard kill and a SIGTERM and report acked, lost, duplicates, gaps, ops/s, p99 and max stall measured on the current head.
 - `parts` is fixed per database. Kata hand manifests mirror Pyramid's hand pods; keep them in step.
 - Set `SHIPPY_REMOTE_BUILD=0` for local builds.

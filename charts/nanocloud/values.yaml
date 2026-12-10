@@ -1,9 +1,9 @@
 image:
-  repository: ghcr.io/tempoxyz/nanocloud
+  repository: ghcr.io/nanocodexyz/nanocloud
   tag: ""
   pullPolicy: IfNotPresent
 handImage:
-  repository: ghcr.io/tempoxyz/nanocloud-hand
+  repository: ghcr.io/nanocodexyz/nanocloud-hand
   tag: ""
 imagePullSecrets: []
 
