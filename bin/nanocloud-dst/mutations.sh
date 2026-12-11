@@ -27,7 +27,7 @@ mutations=(
     "session-unleased@$sessions@s/ AND EXISTS \(SELECT 1 FROM nanocode_log_fence.*?BIGINT\)\)//@0..500"
     "session-unfenced@$sessions@s/ AND epoch = CAST\(..::text AS BIGINT\) RETURNING events/ RETURNING events/@0..500"
     "driver-never-settles@$sessions@s/                    _ => false,/                    _ => true,/@0..500"
-    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@8700..8800"
+    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@17800..17900"
     "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@0..100"
     "run-not-cancelled@$replica@s/pin!\(lapsed\(shared, part, epoch\)\)/pin!(std::future::pending::<()>())/@0..2000"
     "run-unfenced@$replica@s/        shared\.hands\.fence\(scope, epoch\)\.await\?;\n//@0..2000"
