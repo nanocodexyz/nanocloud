@@ -23,11 +23,11 @@ mutations=(
     "epoch-reissued@$db@s/let claimed = self\.model\.claim_lease\(part, node, ttl_ms, grace_ms\)\.await\?;/let claimed = self.model.claim_lease(part, node, ttl_ms, grace_ms).await?.map(|(epoch, until)| (epoch.saturating_sub(1).max(1), until));/@0..300"
     "stray-lease-kept@$replica@s/\.filter\(\|part\| shared\.owner\(\*part\)\.is_none\(\) && shared\.log\.held\(\*part\)\.is_some\(\)\)/.filter(|_| false)/@0..1000"
     "pool-no-evict@$replica@s/ErrorKind::OutOfMemory && evict\(shared\)/ErrorKind::OutOfMemory \&\& false/@0..3000"
-    "reap-any-instance@$replica@s/ \|\| '\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\)//g; s/m\.presence LIKE '%\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\) AND //@3100..3200"
+    "reap-any-instance@$replica@s/ \|\| '\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\)//g; s/m\.presence LIKE '%\x40' \|\| CAST\(pg_postmaster_start_time\(\) AS TEXT\) AND //@600..700"
     "session-unleased@$sessions@s/ AND EXISTS \(SELECT 1 FROM nanocode_log_fence.*?BIGINT\)\)//@0..500"
     "session-unfenced@$sessions@s/ AND epoch = CAST\(..::text AS BIGINT\) RETURNING events/ RETURNING events/@0..500"
     "driver-never-settles@$sessions@s/                    _ => false,/                    _ => true,/@0..500"
-    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@93300..93400"
+    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@8700..8800"
     "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@0..100"
     "shard-load-misrouted@$shards@s/self\.of\(part\)\.load\(part, scope\)/self.shards[0].load(part, scope)/@0..300"
 )
