@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
 use nanocode_agent::{
-    HarnessFamily, ModelSelection, NanocodeError, PromptRequest, Thinking, Turn,
-    events::AgentEventKind,
+    ExecutionPolicyDisposition, HarnessFamily, ModelSelection, NanocodeError, PromptRequest,
+    Thinking, Turn, events::AgentEventKind,
 };
 use nanocode_agent_host::GateLogs;
 use nanocode_backend_claude::{
@@ -87,10 +87,10 @@ const SESSION_SCOPE: &str = concat!(
 );
 const PROMPT: &str = "WITH t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = $1::text RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING CAST(turn AS TEXT)";
 const CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE session = $1::text AND state IN ('queued', 'started') RETURNING CAST(turn AS TEXT)";
-const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY seq LIMIT CAST($3::text AS BIGINT)";
+const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY nanocloud_session_event.seq LIMIT CAST($3::text AS BIGINT)";
 const LOADED: &str = "SELECT harness, model, summary FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
 const SUMMARY: &str = "UPDATE nanocloud_session SET summary = $3::text WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT) RETURNING id";
-const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END, origin FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY turn LIMIT 1";
+const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END, origin FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY nanocloud_session_input.turn LIMIT 1";
 const CANCELLED: &str = "SELECT CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND turn = CAST($2::text AS BIGINT)";
 const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text, error = NULLIF($5::text, '') WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
 const FAIL_OPEN: &str = "UPDATE nanocloud_session_input SET state = 'failed', error = $3::text WHERE session = $1::text AND state IN ('queued', 'started') AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING CAST(turn AS TEXT)";
@@ -105,7 +105,7 @@ const HOOK_PAUSED: &str = "SELECT id FROM nanocloud_automation WHERE hook = $1::
 const AUTOMATION_DELETE: &str = "UPDATE nanocloud_automation SET deleted = TRUE WHERE id = $1::text AND deleted = FALSE RETURNING id";
 const RUN_BY_ID: &str = "WITH a AS (SELECT id, session, prompt FROM nanocloud_automation WHERE id = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, $3::text FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
 const RUN_BY_HOOK: &str = "WITH a AS (SELECT id, session, prompt FROM nanocloud_automation WHERE hook = $1::text AND deleted = FALSE AND paused = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, $3::text FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
-const DUE: &str = "SELECT id, cron, CAST(next_ms AS TEXT), CAST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_automation WHERE deleted = FALSE AND paused = FALSE AND cron IS NOT NULL AND next_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AND CAST(part AS TEXT) = ANY(string_to_array($1::text, ',')) ORDER BY next_ms LIMIT CAST($2::text AS BIGINT)";
+const DUE: &str = "SELECT id, cron, CAST(next_ms AS TEXT), CAST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_automation WHERE deleted = FALSE AND paused = FALSE AND cron IS NOT NULL AND next_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AND CAST(part AS TEXT) = ANY(string_to_array($1::text, ',')) ORDER BY nanocloud_automation.next_ms LIMIT CAST($2::text AS BIGINT)";
 const FIRE: &str = "WITH a AS (UPDATE nanocloud_automation SET next_ms = CAST($3::text AS BIGINT) WHERE id = $1::text AND next_ms = CAST($2::text AS BIGINT) AND deleted = FALSE AND paused = FALSE RETURNING id, session, prompt), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', 'cron' FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, 'cron' FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
 const CREDENTIAL: &str =
     "SELECT CAST(revision AS TEXT), payload FROM nanocloud_credential WHERE name = $1::text";
@@ -445,6 +445,27 @@ const fn permanent(error: &NanocodeError) -> bool {
             | NanocodeError::ReplayedCheckpointUnavailable
             | NanocodeError::UnsupportedCapability { .. }
     )
+}
+
+fn reopens(error: &NanocodeError) -> bool {
+    match error {
+        NanocodeError::AgentStopped
+        | NanocodeError::TurnStopped
+        | NanocodeError::ExecutionPolicyOwnerStopped => true,
+        NanocodeError::Backend { source, .. } => {
+            source.downcast_ref::<StoreError>().is_some_and(|store| {
+                !matches!(
+                    store,
+                    StoreError::UnsupportedFormat { .. }
+                        | StoreError::SchemaBehind { .. }
+                        | StoreError::Compacted { .. }
+                )
+            })
+        }
+        _ => error
+            .execution_policy_disposition()
+            .is_some_and(|disposition| disposition != ExecutionPolicyDisposition::Fatal),
+    }
 }
 
 impl Engine {
@@ -847,10 +868,15 @@ impl Engine {
             let request = PromptRequest::new(prompt).request_id(format!("{}-{turn}", claimed.id));
             let ended = match agent.prompt(request).await {
                 Ok(running) => self.follow(&claimed, turn, running).await?,
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(error),
             };
-            let Some(ended) = ended.transpose() else {
-                return Ok(());
+            let ended = match ended {
+                Ok(None) => return Ok(()),
+                Ok(Some(message)) => Ok(message),
+                Err(error) if reopens(&error) => {
+                    return Err(format!("turn {turn} reopens the session: {error}"));
+                }
+                Err(error) => Err(error.to_string()),
             };
             let (kind, state, data, error) = match ended {
                 Ok(message) => (
@@ -876,7 +902,7 @@ impl Engine {
         claimed: &Claimed,
         turn: u64,
         running: Turn,
-    ) -> Result<Result<Option<String>, String>, String> {
+    ) -> Result<Result<Option<String>, NanocodeError>, String> {
         let Turn {
             mut events,
             mut result,
@@ -944,9 +970,7 @@ impl Engine {
                 }
             }
         };
-        Ok(ended
-            .map(|result| Some(result.final_message().to_owned()))
-            .map_err(|error| error.to_string()))
+        Ok(ended.map(|result| Some(result.final_message().to_owned())))
     }
 
     async fn api(
