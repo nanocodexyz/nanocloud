@@ -28,7 +28,7 @@ flowchart LR
 
 ## API
 
-[docs/API.md](docs/API.md) covers bearer auth and API keys, backends, sessions, turns, streaming and usage, with curl examples.
+[docs/API.md](docs/API.md) covers bearer auth and API keys, backends, sessions, turns, streaming, OpenAI-compatible chat completions and usage, with curl examples.
 
 | Method | Path | Body | Answer |
 |---|---|---|---|
@@ -125,10 +125,12 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata   
 ```sh
 cargo build --release -p nanocloud-tui
 target/release/nanocloud-tui --url http://127.0.0.1:8080 --scope demo
-target/release/nanocloud-tui login     # check the server and scope and save them (and a bearer token, if given)
+target/release/nanocloud-tui login     # check the server and scope and save them (and an API key, if given)
+target/release/nanocloud-tui whoami    # which key the server sees
+target/release/nanocloud-tui keys create ci   # mint an API key (admin keys only); also keys, keys revoke ID
 ```
 
-The server comes from `--url`, `NANOCLOUD_URL`, the address saved by `login`, then `http://127.0.0.1:8080`; the scope from `--scope`, `NANOCLOUD_SCOPE`, the saved scope, then `default`; a bearer token (an API key or the admin token, see [docs/API.md](docs/API.md)) from `NANOCLOUD_TOKEN` or the saved token (`l` on the home screen sets one).
+The server comes from `--url`, `NANOCLOUD_URL`, the address saved by `login`, then `http://127.0.0.1:8080`; the scope from `--scope`, `NANOCLOUD_SCOPE`, the saved scope, then `default`; an API key (or the admin token, see [docs/API.md](docs/API.md)) from `--key`, `NANOCLOUD_API_KEY`, `NANOCLOUD_TOKEN` or the saved key (`l` on the home screen sets one).
 
 Home lists sessions as Running (queued or started) and Recent, newest first, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); a session whose latest turn failed (`state` `failed`) shows under Needs you. `tab` switches to automations, with each one's schedule, next run or `paused`, prompt, session and recent runs: `enter` opens its session, `r` runs it now and `p` pauses or resumes it. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a prompt (queued as the next turn while one runs), `esc` twice cancels the running and queued turns, `v` or `/review` shows as diffs the `apply_patch` patches the agent ran through `sandbox_shell` (and Claude `Edit`/`MultiEdit`/`Write` calls) that did not fail, and `?` lists every key. A turn shows its prompt when `turn.started` carries one, and a `turn N` divider otherwise; the title is the first prompt line.
 

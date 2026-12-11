@@ -615,14 +615,33 @@ async fn route(
         (method, path) => match path.strip_prefix("scope/") {
             Some(rest) => scoped(shared, request, method, rest, query, out).await,
             None => match &shared.platform {
-                Some(platform) if path.starts_with("v1/") => platform
-                    .route(&**shared, request, out, sink)
-                    .await
-                    .unwrap_or_else(|| missing(out)),
+                Some(platform) if path.starts_with("v1/") => {
+                    if let Some(part) = elsewhere(shared, request, path) {
+                        return forward(shared, part, request, out).await;
+                    }
+                    platform
+                        .route(&**shared, request, out, sink)
+                        .await
+                        .unwrap_or_else(|| missing(out))
+                }
                 _ => missing(out),
             },
         },
     }
+}
+
+fn elsewhere(shared: &Shared, request: &Request<'_>, path: &str) -> Option<Partition> {
+    let (scope, rest) = path.strip_prefix("v1/scopes/")?.split_once('/')?;
+    if request.forwarded
+        || !(rest == "files" || rest.starts_with("files/"))
+        || !body::scope_valid(scope, &shared.settings.limits)
+    {
+        return None;
+    }
+    let part = shared.log.partition(scope);
+    sessions::Host::leased(shared, part.0)
+        .is_none()
+        .then_some(part)
 }
 
 async fn drain_route(shared: &Arc<Shared>, out: &mut Out) -> u16 {

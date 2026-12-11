@@ -94,12 +94,16 @@ fn setting(given: Option<String>, variable: &str, saved: Option<PathBuf>, defaul
         .unwrap_or_else(|| default.to_owned())
 }
 
-pub fn load(url: Option<String>, scope: Option<String>) -> Config {
+pub fn load(url: Option<String>, scope: Option<String>, key: Option<String>) -> Config {
     let url = setting(url, "NANOCLOUD_URL", url_path(), DEFAULT_URL);
     let scope = setting(scope, "NANOCLOUD_SCOPE", scope_path(), DEFAULT_SCOPE);
-    let token = std::env::var("NANOCLOUD_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty())
+    let token = key
+        .filter(|key| !key.is_empty())
+        .or_else(|| {
+            ["NANOCLOUD_API_KEY", "NANOCLOUD_TOKEN"]
+                .iter()
+                .find_map(|variable| std::env::var(variable).ok().filter(|key| !key.is_empty()))
+        })
         .or_else(|| read(token_path()));
     Config { url, scope, token }
 }

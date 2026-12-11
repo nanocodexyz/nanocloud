@@ -1074,7 +1074,20 @@ impl Engine {
         let segments: Vec<&str> = rest.split('/').collect();
         let answer = match (request.method, segments.as_slice()) {
             (Method::Get, ["models"]) => self.models(out),
+            (Method::Post, ["chat", "completions"]) => {
+                self.chat(host, request, query, out, sink).await
+            }
             (Method::Get, ["backends"]) => self.backends(out),
+            (Method::Get, ["scopes", scope, "files"]) => self.files(host, scope, query, out).await,
+            (Method::Delete, ["scopes", scope, "files"]) => {
+                self.remove_file(host, scope, query, out).await
+            }
+            (Method::Get, ["scopes", scope, "files", "content"]) => {
+                self.read_file(host, scope, query, out).await
+            }
+            (Method::Post, ["scopes", scope, "files", "content"]) => {
+                self.write_file(host, scope, request, query, out).await
+            }
             (Method::Get, ["me"]) => self.me(out),
             (Method::Get, ["usage"]) => self.usage(query, out).await,
             (Method::Post, ["sessions"]) => self.open_session(host, request, out, sink).await,
@@ -1469,6 +1482,8 @@ pub(crate) enum Fault {
     Store,
     Large,
     Unavailable,
+    Hand,
+    Moved,
 }
 
 impl From<StoreError> for Fault {
@@ -1486,6 +1501,8 @@ pub(crate) fn answer(fault: Fault, out: &mut Out) -> u16 {
         Fault::Store => (503, "store"),
         Fault::Large => (507, "response_bytes"),
         Fault::Unavailable => (503, "backend_unavailable"),
+        Fault::Hand => (503, "hand"),
+        Fault::Moved => (503, "not_owner"),
     };
     if body::error(kind, out).is_err() {
         panic!("an error answer fits every output buffer");

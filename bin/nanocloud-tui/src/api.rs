@@ -21,7 +21,7 @@ pub enum ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SignedOut => write!(f, "signed out"),
+            Self::SignedOut => write!(f, "signed out: the server wants an API key"),
             Self::Status(code, message) => write!(f, "{code}: {message}"),
             Self::Transport(message) => write!(f, "{message}"),
             Self::Decode(message) => write!(f, "bad answer: {message}"),
@@ -259,7 +259,7 @@ impl Api {
             .text()
             .await
             .map_err(|error| ApiError::Transport(nanocode_http::error_detail(&error)))?;
-        if status == 401 || status == 403 {
+        if status == 401 {
             return Err(ApiError::SignedOut);
         }
         if !(200..300).contains(&status) {
@@ -333,6 +333,24 @@ impl Api {
         let path = format!("/sessions/{}/cancel", escape(id));
         let value = self.call(Method::POST, &path, None, Duration::ZERO).await?;
         Ok(!list(&value, "cancelled").is_empty())
+    }
+
+    pub async fn me(&self) -> Answer<Value> {
+        self.get("/me").await
+    }
+
+    pub async fn keys(&self) -> Answer<Value> {
+        self.get("/keys").await
+    }
+
+    pub async fn create_key(&self, name: &str, admin: bool) -> Answer<Value> {
+        self.post("/keys", json!({ "name": name, "admin": admin }))
+            .await
+    }
+
+    pub async fn revoke_key(&self, id: &str) -> Answer<Value> {
+        let path = format!("/keys/{}/revoke", escape(id));
+        self.call(Method::POST, &path, None, Duration::ZERO).await
     }
 
     pub async fn automations(&self) -> Answer<Vec<Automation>> {

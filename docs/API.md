@@ -1,6 +1,6 @@
 # nanocloud API
 
-Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
+Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, OpenAI-compatible chat completions, workspace files, webhooks, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
 
 ## Authentication
 
@@ -105,12 +105,81 @@ curl -N -X POST $NC/v1/sessions/$S/turns -H "authorization: Bearer $KEY" \
 # data: {"seq":12,…,"kind":"turn.done","data":{"final_message":"1, 2, 3","usage":{…}}}
 ```
 
+## Chat completions (OpenAI and AI SDK clients)
+
+`POST /v1/chat/completions` takes an OpenAI chat completions request and runs it as a turn of a nanocode session, so OpenAI SDKs and the AI SDK's OpenAI-compatible provider work against nanocloud by pointing their base URL at `$NC/v1` and their API key at a nanocloud key. `GET /v1/models` is the matching model list.
+
+| Field | Meaning |
+|---|---|
+| `model` | a model id from `/v1/models`, `HARNESS/MODEL` (`pi/claude-sonnet-4-5`), or a bare backend name for its default model; a bare model id goes to the first available backend that lists it |
+| `messages` | `system`/`developer` messages become the session's instructions; the last message must be `user` and is the prompt; earlier turns are folded into it as a transcript |
+| `stream` | `true` answers OpenAI `chat.completion.chunk` server-sent events ending in `data: [DONE]`, with `stream_options.include_usage` adding a final usage chunk |
+| `reasoning_effort` | a nanocode thinking level |
+| `session` | (nanocloud) continue an existing session: only the last user message is sent, since the session remembers the rest |
+| `scope` | (nanocloud) the scope of the new session, or `?scope=`; default `default` |
+
+The answer is a `chat.completion` whose `choices[0].message` carries the agent's final message (and `reasoning_content` when the backend streamed reasoning), `usage` in OpenAI's shape, and the nanocloud `session` and `turn` so a client can continue it or read its events. The agent runs its own tools on its hand, so a request with `tools` answers 400 `tools`, and `n` must be 1. `Idempotency-Key` works as on `POST /v1/sessions`. A turn that fails answers 502 `turn_failed` (in a stream, an `error` chunk); one still running after `stream_ms_max` answers 504 `timeout` with its session and turn.
+
+```sh
+curl -s $NC/v1/chat/completions -H "authorization: Bearer $KEY" \
+  -d '{"model":"pi/claude-sonnet-4-5","messages":[{"role":"user","content":"Say hi"}]}'
+# {"id":"chatcmpl-019…-1","object":"chat.completion","model":"pi/claude-sonnet-4-5","choices":[{"index":0,"message":{"role":"assistant","content":"Hi!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,…},"session":"019…","turn":1}
+curl -sN $NC/v1/chat/completions -H "authorization: Bearer $KEY" \
+  -d '{"model":"pi/claude-sonnet-4-5","stream":true,"messages":[{"role":"user","content":"Count to three"}]}'
+# data: {"id":"chatcmpl-…","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],…}
+# data: {…"delta":{"content":"1, 2"}…}
+# data: {…"delta":{},"finish_reason":"stop"}…}
+# data: [DONE]
+```
+
+```ts
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { streamText } from "ai";
+const nanocloud = createOpenAICompatible({ name: "nanocloud", baseURL: process.env.NC + "/v1", apiKey: process.env.KEY });
+const result = streamText({ model: nanocloud("pi/claude-sonnet-4-5"), prompt: "Count to three" });
+for await (const text of result.textStream) process.stdout.write(text);
+```
+
+## Files
+
+Every session of a scope shares one workspace: the `/work` directory of the scope's hand, where the agent's `sandbox_shell` runs. These routes read and change it from outside, on the node holding the scope (another node forwards the request there). `path` is relative to the workspace, without `..` segments.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| GET | `/v1/scopes/{scope}/files?path=DIR` | | `{"scope","path","entries":[{"name","type","bytes"}]}`, `type` one of `file`, `dir`, `link`; `path` defaults to the workspace root |
+| GET | `/v1/scopes/{scope}/files/content?path=FILE` | | `{"scope","path","bytes","content_base64","content"?}`; `content` when the file is UTF-8 |
+| POST | `/v1/scopes/{scope}/files/content?path=FILE` | `{"content"}` or `{"content_base64"}` | `{"scope","path","bytes"}`; creates parent directories and replaces the file |
+| DELETE | `/v1/scopes/{scope}/files?path=P` | | `{"scope","path","deleted":true}`; removes a file or a whole directory |
+
+A missing path answers 404 `not_found`, a directory where a file is wanted 409 `not_a_file`, a file too large for one answer 507 `response_bytes`, and a write whose content does not fit one hand script (`value_bytes_max`) or a hand that cannot run it 503 `hand`.
+
+```sh
+curl -s -X POST "$NC/v1/scopes/demo/files/content?path=notes/todo.md" -H "authorization: Bearer $KEY" -d '{"content":"- ship it\n"}'
+# {"scope":"demo","path":"notes/todo.md","bytes":10}
+curl -s "$NC/v1/scopes/demo/files?path=notes" -H "authorization: Bearer $KEY"
+# {"scope":"demo","path":"notes","entries":[{"name":"todo.md","type":"file","bytes":10}]}
+curl -s "$NC/v1/scopes/demo/files/content?path=notes/todo.md" -H "authorization: Bearer $KEY"
+# {"scope":"demo","path":"notes/todo.md","bytes":10,"content_base64":"LSBzaGlwIGl0Cg==","content":"- ship it\n"}
+curl -s -X DELETE "$NC/v1/scopes/demo/files?path=notes" -H "authorization: Bearer $KEY"
+```
+
+## Webhooks
+
+An automation's `hook` is an inbound webhook: `POST /v1/hooks/{hook}` needs no API key (the 32-character hook is the secret), appends its request body to the automation's prompt after a blank line and queues it as the next turn of the automation's session, answering `{"session","turn"}`, or 409 `paused` while the automation is paused. Point GitHub, Linear or any service that posts on events at it, and follow the turn with the session's event stream. The README's Automations section has the rest of the automation routes.
+
+```sh
+H=$(curl -s -X POST $NC/v1/automations -H "authorization: Bearer $KEY" \
+  -d '{"scope":"demo","harness":"pi","prompt":"Triage this event."}' | jq -r .hook)
+curl -s -X POST $NC/v1/hooks/$H -d '{"action":"opened","title":"Crash on start"}'
+# {"session":"019…","turn":1}
+```
+
 ## Idempotency
 
 `POST /v1/sessions` with an `Idempotency-Key` header creates at most one session per scope and key: a retry answers 200 with the same session (and the same turn when it carried a `prompt`). `POST …/turns` takes the key as `request_id` in the body or the `Idempotency-Key` header, and a retry with the same key answers `"created":false` with the turn the first request made instead of queueing another. Keys are up to 64 letters, digits, `-`, `_`, `.` or `:`.
 
 ## Errors and pagination
 
-Every error is a JSON body `{"error":"<kind>"}` with its status: 400 names the bad field (`scope`, `harness`, `model`, `prompt`, `thinking`, `limit`, `idempotency_key`, `body`), 401 `unauthorized` or `invalid_api_key`, 403 `admin_only`, 404 `not_found`, 409 `deleted`, `turn_ended` or `request_in_flight`, 503 `backend_unavailable` or `store`, 507 `response_bytes`.
+Every error is a JSON body `{"error":"<kind>"}` with its status: 400 names the bad field (`scope`, `harness`, `model`, `prompt`, `thinking`, `limit`, `idempotency_key`, `body`, for chat completions `messages`, `tools`, `n`, `stream`, `reasoning_effort`, for files `path`, `content`, `content_base64`), 401 `unauthorized` or `invalid_api_key`, 403 `admin_only`, 404 `not_found`, 409 `deleted`, `turn_ended`, `request_in_flight`, `not_a_file` or `paused`, 502 `turn_failed`, 503 `backend_unavailable`, `store`, `hand` or `not_owner`, 504 `timeout`, 507 `response_bytes`.
 
 Lists page with a cursor: each answer carries `next`, `null` once a page comes back short, which the next request passes as `before` (sessions, keys) or `after` (turns, events). `limit` is at most `events_page` (64).

@@ -44,7 +44,7 @@ const TURN_ONE: &str = concat!(
 const TURN_CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE session = $1::text AND turn = CAST($2::text AS BIGINT) AND state IN ('queued', 'started') RETURNING CAST(turn AS TEXT)";
 const USAGE: &str = "SELECT s.harness, s.model, CAST(count(i.usage) AS TEXT), CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'input_tokens' AS BIGINT)), 0) AS TEXT), CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'cached_input_tokens' AS BIGINT)), 0) AS TEXT), CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'output_tokens' AS BIGINT)), 0) AS TEXT), CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'reasoning_output_tokens' AS BIGINT)), 0) AS TEXT), coalesce(CAST(sum(CAST(i.usage::jsonb ->> 'cost_nano_usd' AS BIGINT)) AS TEXT), '') FROM nanocloud_session s JOIN nanocloud_session_input i ON i.session = s.id WHERE ($1::text = '' OR s.scope = $1::text) AND i.usage IS NOT NULL AND i.ended_ms >= CAST($2::text AS BIGINT) AND i.ended_ms < CAST($3::text AS BIGINT) GROUP BY s.harness, s.model ORDER BY s.harness, s.model";
 
-fn request_id(text: &str) -> Result<&str, Fault> {
+pub(crate) fn request_id(text: &str) -> Result<&str, Fault> {
     if text.len() > ID_BYTES_MAX
         || !text
             .bytes()
@@ -55,7 +55,7 @@ fn request_id(text: &str) -> Result<&str, Fault> {
     Ok(text)
 }
 
-fn text_field<'a>(body: &'a Value, name: &'static str) -> Result<&'a str, Fault> {
+pub(crate) fn text_field<'a>(body: &'a Value, name: &'static str) -> Result<&'a str, Fault> {
     match body.get(name) {
         None | Some(Value::Null) => Ok(""),
         Some(Value::String(text)) => Ok(text),
@@ -63,7 +63,7 @@ fn text_field<'a>(body: &'a Value, name: &'static str) -> Result<&'a str, Fault>
     }
 }
 
-fn streams(request: &Request<'_>, query: &str) -> bool {
+pub(crate) fn streams(request: &Request<'_>, query: &str) -> bool {
     request.accept.contains(EVENT_STREAM) || parameter(query, "stream").as_deref() == Some("1")
 }
 
@@ -114,7 +114,7 @@ fn totals(row: &[Option<String>], first: usize) -> Result<Value, Fault> {
 }
 
 impl Engine {
-    fn available(&self, harness: &str) -> bool {
+    pub(crate) fn available(&self, harness: &str) -> bool {
         matches!(self.logins.get(harness), Some(Ok(())))
     }
 
@@ -176,7 +176,7 @@ impl Engine {
         Ok(cell(row, 0)? == "1")
     }
 
-    async fn create_turn(
+    pub(crate) async fn create_turn(
         &self,
         id: &str,
         prompt: &str,
@@ -214,33 +214,12 @@ impl Engine {
         let instructions = text_field(&body, "instructions")?;
         let prompt = text_field(&body, "prompt")?;
         let key = request_id(request.idempotency)?;
-        let part = host.partition(&scope).to_string();
-        let rows = self
-            .query(
-                "nanocloud_session_open",
-                SESSION_OPEN,
-                &[
-                    &scope,
-                    &part,
-                    &harness,
-                    &model,
-                    title,
-                    thinking,
-                    instructions,
-                    key,
-                ],
+        let (id, created) = self
+            .insert_session(
+                host,
+                [&scope, &harness, &model, title, thinking, instructions, key],
             )
             .await?;
-        let (id, created) = match rows.first() {
-            Some(row) => (cell(row, 0)?.to_owned(), true),
-            None => {
-                let rows = self
-                    .query("nanocloud_session_by_key", SESSION_BY_KEY, &[&scope, key])
-                    .await?;
-                let row = rows.first().ok_or(Fault::Store)?;
-                (cell(row, 0)?.to_owned(), false)
-            }
-        };
         let turn = if prompt.is_empty() {
             None
         } else {
@@ -255,6 +234,38 @@ impl Engine {
         answer["turn"] = turn.map(|(turn, _, _)| turn).into();
         reply(out, &answer)?;
         Ok(if created { 201 } else { 200 })
+    }
+
+    pub(crate) async fn insert_session(
+        &self,
+        host: &dyn Host,
+        [scope, harness, model, title, thinking, instructions, key]: [&str; 7],
+    ) -> Result<(String, bool), Fault> {
+        let part = host.partition(scope).to_string();
+        let rows = self
+            .query(
+                "nanocloud_session_open",
+                SESSION_OPEN,
+                &[
+                    scope,
+                    &part,
+                    harness,
+                    model,
+                    title,
+                    thinking,
+                    instructions,
+                    key,
+                ],
+            )
+            .await?;
+        if let Some(row) = rows.first() {
+            return Ok((cell(row, 0)?.to_owned(), true));
+        }
+        let rows = self
+            .query("nanocloud_session_by_key", SESSION_BY_KEY, &[scope, key])
+            .await?;
+        let row = rows.first().ok_or(Fault::Store)?;
+        Ok((cell(row, 0)?.to_owned(), false))
     }
 
     pub(crate) async fn page(&self, query: &str, out: &mut Out) -> Result<u16, Fault> {
