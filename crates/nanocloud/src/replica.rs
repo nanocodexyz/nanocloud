@@ -371,6 +371,7 @@ pub struct Shared {
     counters: Counters,
     hands: Hands,
     platform: Option<Arc<dyn sessions::Platform>>,
+    guard: Option<Arc<dyn sessions::Guard>>,
 }
 
 impl Shared {
@@ -398,6 +399,7 @@ pub struct Stores {
     pub log: Arc<Log>,
     pub data: Arc<Parts>,
     pub platform: Option<Arc<dyn sessions::Platform>>,
+    pub guard: Option<Arc<dyn sessions::Guard>>,
 }
 
 pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(), String> {
@@ -440,6 +442,7 @@ pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(
         settings,
         hands,
         platform: stores.platform,
+        guard: stores.guard,
     });
     if let Some(platform) = shared.platform.clone() {
         spawn(reconcile(Arc::clone(&shared), platform));
@@ -521,9 +524,49 @@ fn missing(out: &mut Out) -> u16 {
     404
 }
 
+fn denied(denied: &sessions::Denied, out: &mut Out) -> u16 {
+    out.clear();
+    let (status, kind) = match denied {
+        sessions::Denied::Missing => (401, "unauthorized"),
+        sessions::Denied::Invalid => (401, "invalid_api_key"),
+        sessions::Denied::Store => (503, "store"),
+    };
+    if body::error(kind, out).is_err() {
+        panic!("an error answer fits every output buffer");
+    }
+    status
+}
+
+fn forbidden(out: &mut Out) -> u16 {
+    out.clear();
+    if body::error("admin_only", out).is_err() {
+        panic!("an error answer fits every output buffer");
+    }
+    403
+}
+
 async fn route(shared: &Arc<Shared>, request: &Request<'_>, out: &mut Out) -> u16 {
     let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
     let path = path.trim_start_matches('/');
+    let public = matches!(
+        (request.method, path),
+        (Method::Get, "healthz" | "readyz" | "metrics")
+    ) || path.starts_with("v1/hooks/");
+    let access = match &shared.guard {
+        Some(guard) if !public => match guard.check(request.authorization).await {
+            Ok(access) => Some(access),
+            Err(refused) => return denied(&refused, out),
+        },
+        _ => None,
+    };
+    if let (Some(guard), Some(access)) = (&shared.guard, &access) {
+        if path.starts_with("admin/") && !access.admin {
+            return forbidden(out);
+        }
+        if let Some(status) = guard.route(access, request, out).await {
+            return status;
+        }
+    }
     match (request.method, path) {
         (Method::Get, "healthz") => written(out.text("{\"ok\":true}"), out),
         (Method::Get, "readyz") => ready(shared, out),
@@ -1021,7 +1064,13 @@ async fn send(
     let status = {
         let called = timeout(
             bound,
-            conn.call(request.method, request.path, true, request.body),
+            conn.call(
+                request.method,
+                request.path,
+                true,
+                request.authorization,
+                request.body,
+            ),
         )
         .await;
         let response = match called {

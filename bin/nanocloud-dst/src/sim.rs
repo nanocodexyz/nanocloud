@@ -404,6 +404,7 @@ fn boot(node: Node) {
             members: Arc::clone(&pgs[0]),
             expiring: pgs[1..].iter().cloned().collect(),
             platform: Some(platform),
+            guard: None,
             log,
             data: Arc::new(sharded(DATA_BOUND_MS)),
         };
@@ -436,7 +437,7 @@ async fn request(
             .await
             .map_err(|error| format!("connect: {error}"))?;
         let response = conn
-            .call(method, path, false, body.as_bytes())
+            .call(method, path, false, "", body.as_bytes())
             .await
             .map_err(|error| format!("call: {error}"))?;
         Ok((

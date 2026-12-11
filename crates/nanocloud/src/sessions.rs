@@ -110,6 +110,28 @@ pub trait Platform: Send + Sync + 'static {
     fn automate<'a>(&'a self, holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>>;
 }
 
+pub enum Denied {
+    Missing,
+    Invalid,
+    Store,
+}
+
+pub struct Access {
+    pub admin: bool,
+    pub id: String,
+}
+
+pub trait Guard: Send + Sync + 'static {
+    fn check<'a>(&'a self, authorization: &'a str) -> Boxed<'a, Result<Access, Denied>>;
+
+    fn route<'a>(
+        &'a self,
+        access: &'a Access,
+        request: &'a Request<'a>,
+        out: &'a mut Out,
+    ) -> Boxed<'a, Option<u16>>;
+}
+
 enum Driver {
     Running {
         part: u32,

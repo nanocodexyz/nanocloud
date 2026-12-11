@@ -16,11 +16,18 @@ pub const RESPONSE_HEAD_BYTES_MAX: usize = 160;
 const FORWARDED: &str = "x-forwarded";
 const HEAD_END: &[u8] = b"\r\n\r\n";
 const DIGITS_U64: usize = 20;
+const NAMED: [&str; 4] = [
+    "authorization",
+    "accept",
+    "idempotency-key",
+    "last-event-id",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
     Post,
+    Delete,
 }
 
 impl Method {
@@ -28,6 +35,7 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -39,6 +47,7 @@ pub struct Frame {
     close: bool,
     path: Range<usize>,
     body: Range<usize>,
+    named: [Range<usize>; NAMED.len()],
 }
 
 pub struct Request<'a> {
@@ -46,6 +55,15 @@ pub struct Request<'a> {
     pub forwarded: bool,
     pub path: &'a str,
     pub body: &'a [u8],
+    pub authorization: &'a str,
+}
+
+struct Message {
+    line: Range<usize>,
+    forwarded: bool,
+    close: bool,
+    body: Range<usize>,
+    named: [Range<usize>; NAMED.len()],
 }
 
 pub struct Response<'a> {
@@ -365,7 +383,10 @@ fn head_end(bytes: &[u8]) -> Option<usize> {
 const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
@@ -484,10 +505,7 @@ impl Conn {
         Ok(read)
     }
 
-    async fn message(
-        &mut self,
-        waiting: bool,
-    ) -> io::Result<Option<(Range<usize>, bool, bool, Range<usize>)>> {
+    async fn message(&mut self, waiting: bool) -> io::Result<Option<Message>> {
         self.compact();
         if self.filled == 0 {
             let read = if waiting {
@@ -515,6 +533,7 @@ impl Conn {
             std::str::from_utf8(&self.input[..end]).map_err(|_| invalid("head is not UTF-8"))?;
         let line_end = head.find("\r\n").unwrap_or(head.len());
         let (mut length, mut forwarded, mut close) = (0usize, false, false);
+        let mut named: [Range<usize>; NAMED.len()] = Default::default();
         for line in head[line_end..]
             .split("\r\n")
             .filter(|line| !line.is_empty())
@@ -523,7 +542,13 @@ impl Conn {
                 return Err(invalid("header without a colon"));
             };
             let (name, value) = (name.trim(), value.trim());
-            if name.eq_ignore_ascii_case("content-length") {
+            let start = value.as_ptr() as usize - head.as_ptr() as usize;
+            if let Some(index) = NAMED
+                .iter()
+                .position(|known| name.eq_ignore_ascii_case(known))
+            {
+                named[index] = start..start + value.len();
+            } else if name.eq_ignore_ascii_case("content-length") {
                 length = value.parse().map_err(|_| invalid("bad content-length"))?;
             } else if name.eq_ignore_ascii_case(FORWARDED) {
                 forwarded = value == "1";
@@ -546,15 +571,21 @@ impl Conn {
             }
         }
         self.consumed = total;
-        Ok(Some((0..line_end, forwarded, close, body..total)))
+        Ok(Some(Message {
+            line: 0..line_end,
+            forwarded,
+            close,
+            body: body..total,
+            named,
+        }))
     }
 
     pub async fn frame(&mut self) -> io::Result<Option<Frame>> {
-        let Some((line, forwarded, close, body)) = self.message(true).await? else {
+        let Some(message) = self.message(true).await? else {
             return Ok(None);
         };
-        let text =
-            std::str::from_utf8(&self.input[line]).map_err(|_| invalid("bad request line"))?;
+        let text = std::str::from_utf8(&self.input[message.line.clone()])
+            .map_err(|_| invalid("bad request line"))?;
         let (method, rest) = text
             .split_once(' ')
             .ok_or_else(|| invalid("bad request line"))?;
@@ -562,29 +593,35 @@ impl Conn {
         let method = match method {
             "GET" => Method::Get,
             "POST" => Method::Post,
-            _ => return Err(invalid("method is not GET or POST")),
+            "DELETE" => Method::Delete,
+            _ => return Err(invalid("method is not GET, POST or DELETE")),
         };
         let path_start = method.text().len() + 1;
         Ok(Some(Frame {
             method,
-            forwarded,
-            close,
+            forwarded: message.forwarded,
+            close: message.close,
             path: path_start..path_start + path_length,
-            body,
+            body: message.body,
+            named: message.named,
         }))
     }
 
     pub fn split(&mut self, frame: &Frame) -> (Request<'_>, &mut Out) {
-        let path = std::str::from_utf8(&self.input[frame.path.clone()]);
-        let Ok(path) = path else {
-            panic!("a framed request line is UTF-8");
+        let input = &self.input;
+        let text = |range: &Range<usize>| {
+            let Ok(text) = std::str::from_utf8(&input[range.clone()]) else {
+                panic!("a framed head is UTF-8");
+            };
+            text
         };
         self.output.clear();
         let request = Request {
             method: frame.method,
             forwarded: frame.forwarded,
-            path,
-            body: &self.input[frame.body.clone()],
+            path: text(&frame.path),
+            body: &input[frame.body.clone()],
+            authorization: text(&frame.named[0]),
         };
         (request, &mut self.output)
     }
@@ -599,6 +636,11 @@ impl Conn {
             b" ",
             reason(status).as_bytes(),
             if close { b"\r\nconnection: close" } else { b"" },
+            if status == 401 {
+                b"\r\nwww-authenticate: Bearer"
+            } else {
+                b""
+            },
             b"\r\ncontent-type: application/json\r\ncontent-length: ",
             length,
             HEAD_END,
@@ -611,6 +653,7 @@ impl Conn {
         method: Method,
         path: &str,
         forwarded: bool,
+        authorization: &str,
         body: &[u8],
     ) -> io::Result<Response<'_>> {
         self.lend()?;
@@ -618,12 +661,19 @@ impl Conn {
         let mut length = [0; DIGITS_U64];
         let length = digits(body.len() as u64, &mut length);
         let flag: &[u8] = if forwarded { b"1" } else { b"0" };
-        let parts: [&[u8]; 9] = [
+        let named: &[u8] = if authorization.is_empty() {
+            b""
+        } else {
+            b"\r\nauthorization: "
+        };
+        let parts: [&[u8]; 11] = [
             method.text().as_bytes(),
             b" ",
             path.as_bytes(),
             b" HTTP/1.1\r\nhost: nanocloud\r\nx-forwarded: ",
             flag,
+            named,
+            authorization.as_bytes(),
             b"\r\ncontent-length: ",
             length,
             HEAD_END,
@@ -636,7 +686,7 @@ impl Conn {
         }
         let range = RESPONSE_HEAD_BYTES_MAX..self.output.length;
         self.stream.write_all(&self.output.bytes[range]).await?;
-        let Some((line, _, _, body)) = self.message(false).await? else {
+        let Some(Message { line, body, .. }) = self.message(false).await? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };
         if self.filled != self.consumed {

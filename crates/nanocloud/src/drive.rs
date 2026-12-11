@@ -72,7 +72,7 @@ async fn exchange(
     path: &str,
     body: &[u8],
 ) -> std::io::Result<Response> {
-    let response = conn.call(method(verb), path, false, body).await?;
+    let response = conn.call(method(verb), path, false, "", body).await?;
     Ok(Response {
         status: response.status,
         body: response.body.to_vec(),

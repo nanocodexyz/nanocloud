@@ -907,7 +907,7 @@ impl Hands {
         let bound = Duration::from_millis(self.settings.run_ms + CALL_SLACK_MS);
         let response = timeout(
             bound,
-            conn.call(Method::Post, &path, false, script.as_bytes()),
+            conn.call(Method::Post, &path, false, "", script.as_bytes()),
         )
         .await
         .map_err(|_| HandError::Call)?
@@ -1032,7 +1032,7 @@ async fn probe(pods: &Pods, pod: &Value) -> Option<(Arc<str>, Conn)> {
     let address = started_address(pod, pods.kata.port)?;
     loop {
         if let Ok(mut conn) = Conn::connect(&address, &pods.pool).await
-            && let Ok(head) = conn.call(Method::Get, "/healthz", false, &[]).await
+            && let Ok(head) = conn.call(Method::Get, "/healthz", false, "", &[]).await
             && head.status == 200
         {
             return Some((address, conn));

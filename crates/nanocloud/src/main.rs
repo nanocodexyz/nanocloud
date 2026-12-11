@@ -1,3 +1,4 @@
+mod auth;
 mod body;
 mod clock;
 mod drive;
@@ -17,7 +18,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -262,6 +263,7 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
             .map_err(|error| format!("migrate workspaces: {error}"))?;
         let tables: Vec<SqlStatement<'_>> = platform::TABLES
             .iter()
+            .chain(auth::TABLES.iter())
             .map(|sql| SqlStatement {
                 sql,
                 params: Vec::new(),
@@ -431,8 +433,26 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             pg(url, size("platform_pool", 4)?)?,
         )),
     };
+    let guard = match options.text("admin_token") {
+        Some(token) if !token.is_empty() => Some(auth::Keys::new(
+            pg(url, size("auth_pool", 2)?)?,
+            token,
+            options.number("auth_cache_ms", 1_000)?,
+            size("events_page", 64)?,
+        )),
+        _ => None,
+    };
     runtime(threads)?.block_on(async {
         layout(&leases, false).await?;
+        match &guard {
+            Some(keys) => {
+                keys.checked()
+                    .await
+                    .map_err(|error| format!("schema behind (run migrate): {error}"))?;
+                eprintln!("nanocloud: bearer auth on: every route but /healthz, /readyz, /metrics and /v1/hooks needs an API key");
+            }
+            None => eprintln!("nanocloud: no admin_token, so the API is open to anyone who reaches it"),
+        }
         for shard in 0..shards {
             let last = Partition(log.store().span(shard).end - 1);
             log.store().fence(last).await.map_err(|error| {
@@ -489,6 +509,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             expiring: leases[1..].iter().cloned().collect(),
             log,
             platform,
+            guard: guard.map(|keys| keys as Arc<dyn sessions::Guard>),
         };
         replica::serve(stores, settings, hands).await
     })
