@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
 use nanocode_agent::{
-    ExecutionPolicyDisposition, HarnessFamily, ModelSelection, NanocodeError, PromptRequest,
+    Agent, ExecutionPolicyDisposition, HarnessFamily, ModelSelection, NanocodeError, PromptRequest,
     Thinking, Turn, events::AgentEventKind,
 };
 use nanocode_agent_host::GateLogs;
@@ -28,6 +28,7 @@ use nanocode_backend_codex::{
 use nanocode_durability_core::{
     KnownSummary, Sql, SqlStatement, StateStore, StateSummary, StoreError,
 };
+use nanocode_executor::spawn;
 use nanocode_gates::GateStateStore;
 use nanocode_store_sql::PgSql;
 use nanocode_sync::Atom;
@@ -157,6 +158,33 @@ struct Routed {
 impl Drop for Routed {
     fn drop(&mut self) {
         self.routes.update(|routes| routes.remove(&self.id));
+    }
+}
+
+struct Leaving(Option<Agent>);
+
+impl Leaving {
+    async fn leave(mut self) {
+        if let Some(agent) = self.0.take() {
+            disconnect(agent).await;
+        }
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(agent) = self.0.take() {
+            spawn(disconnect(agent));
+        }
+    }
+}
+
+async fn disconnect(agent: Agent) {
+    if let Err(error) = agent.disconnect().await {
+        eprintln!(
+            "nanocloud: session {} disconnect: {error}",
+            agent.session_id()
+        );
     }
 }
 
@@ -803,6 +831,14 @@ impl Engine {
             }
             Err(error) => return Err(format!("open session: {error}")),
         };
+        let leaving = Leaving(Some(agent.clone()));
+        let served = self.serve(&claimed, &agent, resumed).await;
+        leaving.leave().await;
+        served
+    }
+
+    async fn serve(&self, claimed: &Claimed, agent: &Agent, resumed: bool) -> Result<(), String> {
+        let claimed = claimed.clone();
         if !self.save_summary(&claimed).await? {
             return Ok(());
         }
