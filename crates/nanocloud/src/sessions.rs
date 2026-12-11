@@ -15,7 +15,7 @@ use nanocode_sync::future::{AbortHandle, abortable};
 
 use crate::{
     clock::Instant,
-    http::{Out, Request},
+    http::{Out, Request, Sink},
 };
 
 pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -99,6 +99,7 @@ pub trait Platform: Send + Sync + 'static {
         host: &'a dyn Host,
         request: &'a Request<'a>,
         out: &'a mut Out,
+        sink: &'a mut Sink<'_>,
     ) -> Boxed<'a, Option<u16>>;
 
     fn drive(

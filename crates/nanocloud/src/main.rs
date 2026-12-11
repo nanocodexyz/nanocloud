@@ -1,4 +1,6 @@
+mod api;
 mod auth;
+mod backends;
 mod body;
 mod clock;
 mod drive;
@@ -18,7 +20,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= stream_ms_max= stream_keepalive_ms= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -420,6 +422,8 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         _ => Some((
             platform::Settings {
                 credentials: options.text("credentials").map(std::path::PathBuf::from),
+                stream_ms_max: options.number("stream_ms_max", 300_000)?,
+                keepalive_ms: options.number("stream_keepalive_ms", 15_000)?,
                 tick_ms: options.number("session_tick_ms", 500)?,
                 rest_ms: options.number("session_rest_ms", 5_000)?,
                 idle_ms: options.number("session_idle_ms", 300_000)?,

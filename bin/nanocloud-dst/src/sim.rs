@@ -67,6 +67,7 @@ impl Platform for Mock {
         _host: &'a dyn Host,
         _request: &'a crate::http::Request<'a>,
         _out: &'a mut crate::http::Out,
+        _sink: &'a mut crate::http::Sink<'_>,
     ) -> Boxed<'a, Option<u16>> {
         Box::pin(async { None })
     }

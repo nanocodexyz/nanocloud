@@ -20,7 +20,7 @@ use crate::{
     body::{self, BodyError, Fold, FoldError, Limits},
     clock::Instant,
     hands::{CALL_SLACK_MS, HandError, Hands},
-    http::{Conn, Method, Out, Overflow, Pool, Request, Shelf, Store},
+    http::{self, Conn, Method, Out, Overflow, Pool, Request, Shelf, Sink, Store},
     sessions,
     shards::Shards,
 };
@@ -501,8 +501,11 @@ async fn connection(shared: Arc<Shared>, conn: Conn) {
             _ => return,
         };
         Counters::bump(&shared.counters.requests);
-        let (request, out) = conn.split(&frame);
-        let status = route(&shared, &request, out).await;
+        let (request, out, mut sink) = conn.split(&frame);
+        let status = route(&shared, &request, out, &mut sink).await;
+        if status == http::STREAMED {
+            return;
+        }
         if conn.respond(status, frame.close()).await.is_err() || frame.close() {
             return;
         }
@@ -545,7 +548,12 @@ fn forbidden(out: &mut Out) -> u16 {
     403
 }
 
-async fn route(shared: &Arc<Shared>, request: &Request<'_>, out: &mut Out) -> u16 {
+async fn route(
+    shared: &Arc<Shared>,
+    request: &Request<'_>,
+    out: &mut Out,
+    sink: &mut Sink<'_>,
+) -> u16 {
     let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
     let path = path.trim_start_matches('/');
     let public = matches!(
@@ -582,7 +590,7 @@ async fn route(shared: &Arc<Shared>, request: &Request<'_>, out: &mut Out) -> u1
             Some(rest) => scoped(shared, request, method, rest, query, out).await,
             None => match &shared.platform {
                 Some(platform) if path.starts_with("v1/") => platform
-                    .route(&**shared, request, out)
+                    .route(&**shared, request, out, sink)
                     .await
                     .unwrap_or_else(|| missing(out)),
                 _ => missing(out),

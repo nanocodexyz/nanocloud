@@ -35,16 +35,16 @@ use nanocode_tool_host::{FunctionHandler, FunctionTool, ToolContext, Tools, embe
 use serde_json::{Value, json};
 
 use crate::{
-    body,
+    backends, body,
     clock::Instant,
-    http::{Method, Out, Request},
+    http::{Method, Out, Request, Sink},
     sessions::{self, Boxed, Claimed, Host},
 };
 
 const SHELL_TOOL: &str = "sandbox_shell";
 const CLAUDE_KEY: &str = "claude";
 const CODEX_KEY: &str = "codex";
-const ID_BYTES_MAX: usize = 64;
+pub(crate) const ID_BYTES_MAX: usize = 64;
 const DELTA_MS: u64 = 250;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MINUTE_MS: u64 = 60_000;
@@ -54,10 +54,10 @@ const ENVELOPE_VERSION: u64 = 1;
 const EVENT_SYNTAX_BYTES: usize = 96;
 const PAGE_SYNTAX_BYTES: usize = 48;
 
-type Defaults = nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness, ()>;
+type Defaults = nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness, backends::Formats>;
 type Nanocode = nanocode_agent::Runtime<Defaults>;
 
-pub const TABLES: [&str; 13] = [
+pub const TABLES: [&str; 25] = [
     "CREATE TABLE IF NOT EXISTS nanocloud_session (id TEXT PRIMARY KEY, scope TEXT NOT NULL, part INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, created_ms BIGINT NOT NULL, epoch BIGINT NOT NULL DEFAULT 0, node TEXT, turns BIGINT NOT NULL DEFAULT 0, events BIGINT NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS nanocloud_session_scope ON nanocloud_session (scope, created_ms)",
     "CREATE TABLE IF NOT EXISTS nanocloud_session_input (session TEXT NOT NULL, turn BIGINT NOT NULL, prompt TEXT NOT NULL, created_ms BIGINT NOT NULL, state TEXT NOT NULL, cancel BOOLEAN NOT NULL DEFAULT FALSE, origin TEXT NOT NULL, PRIMARY KEY (session, turn))",
@@ -71,29 +71,36 @@ pub const TABLES: [&str; 13] = [
     "ALTER TABLE nanocloud_automation ADD COLUMN IF NOT EXISTS paused BOOLEAN NOT NULL DEFAULT FALSE",
     "CREATE TABLE IF NOT EXISTS nanocloud_automation_run (automation TEXT NOT NULL, session TEXT NOT NULL, turn BIGINT NOT NULL, fired_at_ms BIGINT NOT NULL, origin TEXT NOT NULL, PRIMARY KEY (automation, session, turn))",
     "CREATE INDEX IF NOT EXISTS nanocloud_automation_run_recent ON nanocloud_automation_run (automation, fired_at_ms)",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS title TEXT",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS thinking TEXT",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS instructions TEXT",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS deleted_ms BIGINT",
+    "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS idempotency TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS nanocloud_session_idempotency ON nanocloud_session (scope, idempotency) WHERE idempotency IS NOT NULL",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS request_id TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS nanocloud_session_input_request ON nanocloud_session_input (session, request_id) WHERE request_id IS NOT NULL",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS started_ms BIGINT",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS ended_ms BIGINT",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS final_message TEXT",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS usage TEXT",
 ];
-pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation_run r JOIN nanocloud_automation a ON a.id = r.automation JOIN nanocloud_session_input i ON i.session = r.session WHERE a.paused AND i.error IS NULL AND false";
+pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation_run r JOIN nanocloud_automation a ON a.id = r.automation JOIN nanocloud_session_input i ON i.session = r.session JOIN nanocloud_session s ON s.id = i.session WHERE a.paused AND i.error IS NULL AND i.request_id IS NULL AND i.started_ms IS NULL AND i.ended_ms IS NULL AND i.final_message IS NULL AND i.usage IS NULL AND s.title IS NULL AND s.thinking IS NULL AND s.instructions IS NULL AND s.deleted_ms IS NULL AND s.idempotency IS NULL AND false";
 
-const SESSION_NEW: &str = "INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id";
 macro_rules! session_columns {
     () => {
-        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), (SELECT CASE WHEN i.state = 'failed' THEN 'failed' ELSE 'idle' END FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), 'idle'), coalesce((SELECT i.error FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), '') FROM nanocloud_session s"
+        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), (SELECT CASE WHEN i.state = 'failed' THEN 'failed' ELSE 'idle' END FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), 'idle'), coalesce((SELECT i.error FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), ''), coalesce(s.title, ''), coalesce(s.thinking, ''), coalesce(CAST(s.deleted_ms AS TEXT), ''), u.counted, u.input, u.cached, u.output, u.reasoning, u.cost FROM nanocloud_session s LEFT JOIN LATERAL (SELECT CAST(count(i.usage) AS TEXT) AS counted, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'input_tokens' AS BIGINT)), 0) AS TEXT) AS input, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'cached_input_tokens' AS BIGINT)), 0) AS TEXT) AS cached, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'output_tokens' AS BIGINT)), 0) AS TEXT) AS output, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'reasoning_output_tokens' AS BIGINT)), 0) AS TEXT) AS reasoning, coalesce(CAST(sum(CAST(i.usage::jsonb ->> 'cost_nano_usd' AS BIGINT)) AS TEXT), '') AS cost FROM nanocloud_session_input i WHERE i.session = s.id) u ON TRUE"
     };
 }
-const SESSION_ONE: &str = concat!(session_columns!(), " WHERE s.id = $1::text");
-const SESSION_SCOPE: &str = concat!(
-    session_columns!(),
-    " WHERE s.scope = $1::text ORDER BY s.created_ms DESC LIMIT CAST($2::text AS BIGINT)"
-);
-const PROMPT: &str = "WITH t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = $1::text RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING CAST(turn AS TEXT)";
+pub(crate) use session_columns;
+pub(crate) const SESSION_ONE: &str = concat!(session_columns!(), " WHERE s.id = $1::text");
 const CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE session = $1::text AND state IN ('queued', 'started') RETURNING CAST(turn AS TEXT)";
-const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY nanocloud_session_event.seq LIMIT CAST($3::text AS BIGINT)";
-const LOADED: &str = "SELECT harness, model, summary FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
+pub(crate) const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY nanocloud_session_event.seq LIMIT CAST($3::text AS BIGINT)";
+const LOADED: &str = "SELECT harness, model, summary, coalesce(thinking, ''), coalesce(instructions, '') FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
 const SUMMARY: &str = "UPDATE nanocloud_session SET summary = $3::text WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT) RETURNING id";
 const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END, origin FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY nanocloud_session_input.turn LIMIT 1";
 const CANCELLED: &str = "SELECT CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND turn = CAST($2::text AS BIGINT)";
-const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text, error = NULLIF($5::text, '') WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
-const FAIL_OPEN: &str = "UPDATE nanocloud_session_input SET state = 'failed', error = $3::text WHERE session = $1::text AND state IN ('queued', 'started') AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING CAST(turn AS TEXT)";
+const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text, error = NULLIF($5::text, ''), started_ms = CASE WHEN $4::text = 'started' THEN coalesce(started_ms, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) ELSE started_ms END, ended_ms = CASE WHEN $4::text IN ('done', 'failed', 'cancelled') THEN CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) ELSE ended_ms END, final_message = coalesce(NULLIF($6::text, ''), final_message), usage = coalesce(NULLIF($7::text, ''), usage) WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
+const FAIL_OPEN: &str = "UPDATE nanocloud_session_input SET state = 'failed', error = $3::text, ended_ms = CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) WHERE session = $1::text AND state IN ('queued', 'started') AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING CAST(turn AS TEXT)";
 const AUTOMATION_NEW: &str = "WITH s AS (INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id) INSERT INTO nanocloud_automation (id, scope, part, session, prompt, cron, next_ms, hook, created_ms) SELECT substr(md5(random()::text || 'automation' || clock_timestamp()::text), 1, 20), $1::text, CAST($2::text AS INTEGER), s.id, $5::text, NULLIF($6::text, ''), CAST(NULLIF($7::text, '') AS BIGINT), substr(md5(random()::text || 'hook' || clock_timestamp()::text), 1, 32), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) FROM s RETURNING id, session, hook";
 const AUTOMATIONS: &str = "SELECT a.id, a.session, a.prompt, coalesce(a.cron, ''), coalesce(CAST(a.next_ms AS TEXT), ''), a.hook, CASE WHEN a.paused THEN '1' ELSE '0' END, coalesce(CAST(l.fired_at_ms AS TEXT), ''), coalesce(CAST(l.turn AS TEXT), ''), coalesce(i.state, ''), CASE WHEN i.cancel THEN '1' ELSE '0' END FROM nanocloud_automation a LEFT JOIN LATERAL (SELECT r.session, r.turn, r.fired_at_ms FROM nanocloud_automation_run r WHERE r.automation = a.id ORDER BY r.fired_at_ms DESC, r.turn DESC LIMIT 1) l ON TRUE LEFT JOIN nanocloud_session_input i ON i.session = l.session AND i.turn = l.turn WHERE a.scope = $1::text AND a.deleted = FALSE ORDER BY a.created_ms LIMIT CAST($2::text AS BIGINT)";
 const AUTOMATION_CRON: &str =
@@ -114,6 +121,8 @@ const CREDENTIAL_NEXT: &str = "UPDATE nanocloud_credential SET revision = revisi
 
 pub struct Settings {
     pub credentials: Option<PathBuf>,
+    pub stream_ms_max: u64,
+    pub keepalive_ms: u64,
     pub tick_ms: u64,
     pub rest_ms: u64,
     pub idle_ms: u64,
@@ -134,16 +143,14 @@ struct Route {
 
 type Routes = Arc<Atom<BTreeMap<String, Route>>>;
 
-struct Logins {
-    claude: Result<(), String>,
-    codex: Result<(), String>,
-}
+pub(crate) type Logins = BTreeMap<&'static str, Result<(), String>>;
 
 pub struct Engine {
-    settings: Settings,
-    sql: Arc<PgSql>,
+    pub(crate) settings: Settings,
+    pub(crate) sql: Arc<PgSql>,
     runtime: Option<Nanocode>,
-    logins: Logins,
+    pub(crate) logins: Logins,
+    pub(crate) pi_providers: Vec<&'static str>,
     logs: GateLogs,
     routes: Routes,
     me: String,
@@ -219,19 +226,19 @@ impl FunctionHandler for Shell {
     }
 }
 
-fn cell(row: &[Option<String>], index: usize) -> Result<&str, StoreError> {
+pub(crate) fn cell(row: &[Option<String>], index: usize) -> Result<&str, StoreError> {
     row.get(index)
         .and_then(Option::as_deref)
         .ok_or_else(|| StoreError::Backend(format!("row lacks column {index}")))
 }
 
-fn number(row: &[Option<String>], index: usize) -> Result<u64, StoreError> {
+pub(crate) fn number(row: &[Option<String>], index: usize) -> Result<u64, StoreError> {
     cell(row, index)?
         .parse()
         .map_err(|_| StoreError::Backend(format!("column {index} is not a number")))
 }
 
-async fn one(
+pub(crate) async fn one(
     sql: &dyn Sql,
     name: &'static str,
     statement: &'static str,
@@ -249,13 +256,13 @@ async fn one(
     Ok(answers.pop().unwrap_or_default())
 }
 
-struct Credentials {
+pub(crate) struct Credentials {
     sql: Arc<PgSql>,
     http: nanocode_http::Client,
 }
 
 impl Credentials {
-    async fn load(&self, key: &str) -> Result<(u64, Option<String>), StoreError> {
+    pub(crate) async fn load(&self, key: &str) -> Result<(u64, Option<String>), StoreError> {
         let rows = one(&*self.sql, "nanocloud_credential", CREDENTIAL, &[key]).await?;
         match rows.first() {
             Some(row) => Ok((number(row, 0)?, Some(cell(row, 1)?.to_owned()))),
@@ -263,7 +270,7 @@ impl Credentials {
         }
     }
 
-    async fn swap(
+    pub(crate) async fn swap(
         &self,
         key: &str,
         expected: u64,
@@ -382,7 +389,7 @@ impl ChatGptSubscriptionHost for CodexCredentials {
     }
 }
 
-fn read_json(dir: Option<&PathBuf>, name: &str) -> Result<Option<Value>, String> {
+pub(crate) fn read_json(dir: Option<&PathBuf>, name: &str) -> Result<Option<Value>, String> {
     let Some(dir) = dir else {
         return Ok(None);
     };
@@ -567,11 +574,23 @@ impl Engine {
                     .to_owned(),
             )
         };
-        let logins = Logins {
-            claude: claude.as_ref().map(|_| ()).map_err(Clone::clone),
-            codex: openai.as_ref().map(|_| ()).map_err(Clone::clone),
-        };
-        for (name, login) in [("claude", &logins.claude), ("codex", &logins.codex)] {
+        let backends::Opened {
+            antigravity,
+            pi,
+            pi_providers,
+        } = backends::open(&credentials, settings.credentials.as_ref()).await?;
+        let mut logins = Logins::new();
+        logins.insert(
+            CLAUDE_KEY,
+            claude.as_ref().map(|_| ()).map_err(Clone::clone),
+        );
+        logins.insert(CODEX_KEY, openai.as_ref().map(|_| ()).map_err(Clone::clone));
+        logins.insert(
+            backends::ANTIGRAVITY,
+            antigravity.as_ref().map(|_| ()).map_err(Clone::clone),
+        );
+        logins.insert(backends::PI, pi.as_ref().map(|_| ()).map_err(Clone::clone));
+        for (name, login) in &logins {
             match login {
                 Ok(()) => eprintln!("nanocloud: {name} login ready"),
                 Err(error) => eprintln!("nanocloud: {name} sessions will fail: {error}"),
@@ -598,15 +617,21 @@ impl Engine {
             .tool(shell)
             .build()
             .map_err(|error| format!("tools: {error}"))?;
-        let runtime = match (claude, openai) {
-            (Err(_), Err(_)) => None,
-            (claude, openai) => {
+        let runtime = match (claude, openai, antigravity, pi) {
+            (Err(_), Err(_), Err(_), Err(_)) => None,
+            (claude, openai, antigravity, pi) => {
                 let mut builder = Nanocode::builder();
                 if let Ok(claude) = claude {
                     builder = builder.claude(ClaudeHarness::new(claude).direct_tools_for(|_| true));
                 }
                 if let Ok(openai) = openai {
                     builder = builder.openai(CodexHarness::new(openai));
+                }
+                if let Ok(antigravity) = antigravity {
+                    builder = builder.harness(antigravity);
+                }
+                if let Ok(pi) = pi {
+                    builder = builder.harness(pi);
                 }
                 Some(
                     builder
@@ -627,6 +652,7 @@ impl Engine {
             sql,
             runtime,
             logins,
+            pi_providers,
             logs,
             routes,
             me,
@@ -675,13 +701,15 @@ impl Engine {
         turn: u64,
         state: &str,
         error: &str,
+        message: &str,
+        usage: &str,
     ) -> Result<bool, String> {
         let (epoch, turn) = (claimed.epoch.to_string(), turn.to_string());
         one(
             &*self.sql,
             "nanocloud_input_settle",
             SETTLE,
-            &[&claimed.id, &epoch, &turn, state, error],
+            &[&claimed.id, &epoch, &turn, state, error, message, usage],
         )
         .await
         .map(|rows| !rows.is_empty())
@@ -750,23 +778,19 @@ impl Engine {
         let harness = cell(row, 0).map_err(|error| error.to_string())?.to_owned();
         let model = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
         let summary = row.get(2).cloned().flatten();
-        let family = match HarnessFamily::from_str(&harness) {
-            Ok(family) => family,
-            Err(error) => {
-                return self
-                    .fail(&claimed, format!("harness {harness}: {error}"))
-                    .await;
-            }
-        };
-        let login = if family == HarnessFamily::Claude {
-            self.logins.claude.clone()
-        } else if family == HarnessFamily::Codex {
-            self.logins.codex.clone()
-        } else {
-            Err(format!(
-                "this server runs claude and codex sessions, not {harness}"
-            ))
-        };
+        let thinking = cell(row, 3).map_err(|error| error.to_string())?.to_owned();
+        let instructions = cell(row, 4).map_err(|error| error.to_string())?.to_owned();
+        let family = HarnessFamily::new(harness.as_str());
+        let login = self
+            .logins
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_else(|| {
+                Err(format!(
+                    "this server runs {} sessions, not {harness}",
+                    backends::NAMES.join(", ")
+                ))
+            });
         if let Err(error) = login {
             return self.fail(&claimed, error).await;
         }
@@ -817,12 +841,17 @@ impl Engine {
                 .map_err(|error| format!("remember summary: {error}"))?;
             runtime.open_session(&claimed.id).await
         } else {
-            runtime
+            let mut spawn = runtime
                 .spawn()
                 .session_id(claimed.id.clone())
-                .harness_model(ModelSelection::new(family, model))
-                .build()
-                .await
+                .harness_model(ModelSelection::new(family, model));
+            if let Ok(thinking) = Thinking::from_str(&thinking) {
+                spawn = spawn.thinking(thinking);
+            }
+            if !instructions.is_empty() {
+                spawn = spawn.instructions(instructions);
+            }
+            spawn.build().await
         };
         let (agent, _events) = match opened {
             Ok(opened) => opened,
@@ -877,7 +906,7 @@ impl Engine {
                 if !self
                     .emit(&claimed, turn, "turn.cancelled", &json!({}))
                     .await?
-                    || !self.settle(&claimed, turn, "cancelled", "").await?
+                    || !self.settle(&claimed, turn, "cancelled", "", "", "").await?
                 {
                     return Ok(false);
                 }
@@ -896,7 +925,7 @@ impl Engine {
                     &json!({ "epoch": claimed.epoch, "prompt": prompt, "origin": origin }),
                 )
                 .await?
-                || !self.settle(&claimed, turn, "started", "").await?
+                || !self.settle(&claimed, turn, "started", "", "", "").await?
             {
                 return Ok(false);
             }
@@ -907,23 +936,34 @@ impl Engine {
             };
             let ended = match ended {
                 Ok(None) => return Ok(false),
-                Ok(Some(message)) => Ok(message),
+                Ok(Some(finished)) => Ok(finished),
                 Err(error) if reopens(&error) => {
                     return Err(format!("turn {turn} reopens the session: {error}"));
                 }
                 Err(error) => Err(error.to_string()),
             };
-            let (kind, state, data, error) = match ended {
-                Ok(message) => (
+            let (kind, state, data, error, message, usage) = match ended {
+                Ok((message, usage)) => (
                     "turn.done",
                     "done",
-                    json!({ "final_message": message }),
+                    json!({ "final_message": message, "usage": usage }),
+                    String::new(),
+                    message,
+                    usage.map(|usage| usage.to_string()).unwrap_or_default(),
+                ),
+                Err(error) => (
+                    "turn.failed",
+                    "failed",
+                    json!({ "error": error }),
+                    error,
+                    String::new(),
                     String::new(),
                 ),
-                Err(error) => ("turn.failed", "failed", json!({ "error": error }), error),
             };
             if !self.emit(&claimed, turn, kind, &data).await?
-                || !self.settle(&claimed, turn, state, &error).await?
+                || !self
+                    .settle(&claimed, turn, state, &error, &message, &usage)
+                    .await?
                 || !self.save_summary(&claimed).await?
             {
                 return Ok(false);
@@ -937,7 +977,7 @@ impl Engine {
         claimed: &Claimed,
         turn: u64,
         running: Turn,
-    ) -> Result<Result<Option<String>, NanocodeError>, String> {
+    ) -> Result<Result<Option<(String, Option<Value>)>, NanocodeError>, String> {
         let Turn {
             mut events,
             mut result,
@@ -965,6 +1005,7 @@ impl Engine {
                     AgentEventKind::ToolCall
                     | AgentEventKind::ToolResult
                     | AgentEventKind::RunError
+                    | AgentEventKind::ModelCallCompleted
                     | AgentEventKind::AssistantMessage => {
                         let kind = serde_json::to_value(event.kind)
                             .ok()
@@ -1005,7 +1046,20 @@ impl Engine {
                 }
             }
         };
-        Ok(ended.map(|result| Some(result.final_message().to_owned())))
+        Ok(ended.map(|result| {
+            let usage = result.usage().map(|usage| {
+                json!({
+                    "input_tokens": usage.input_tokens(),
+                    "cached_input_tokens": usage.cached_input_tokens(),
+                    "cache_write_input_tokens": usage.cache_write_input_tokens(),
+                    "output_tokens": usage.output_tokens(),
+                    "reasoning_output_tokens": usage.reasoning_output_tokens(),
+                    "total_tokens": usage.total_tokens(),
+                    "cost_nano_usd": usage.estimated_cost().map(|cost| cost.amount().nano_usd()),
+                })
+            });
+            Some((result.final_message().to_owned(), usage))
+        }))
     }
 
     async fn api(
@@ -1013,20 +1067,40 @@ impl Engine {
         host: &dyn Host,
         request: &Request<'_>,
         out: &mut Out,
+        sink: &mut Sink<'_>,
     ) -> Option<Result<u16, Fault>> {
         let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
         let rest = path.trim_start_matches('/').strip_prefix("v1/")?;
         let segments: Vec<&str> = rest.split('/').collect();
         let answer = match (request.method, segments.as_slice()) {
-            (Method::Post, ["sessions"]) => self.create(host, request, out).await,
-            (Method::Get, ["sessions"]) => self.list(query, out).await,
+            (Method::Get, ["models"]) => self.models(out),
+            (Method::Get, ["backends"]) => self.backends(out),
+            (Method::Get, ["me"]) => self.me(out),
+            (Method::Get, ["usage"]) => self.usage(query, out).await,
+            (Method::Post, ["sessions"]) => self.open_session(host, request, out, sink).await,
+            (Method::Get, ["sessions"]) => self.page(query, out).await,
             (Method::Get, ["sessions", id]) => self.show(id, out).await,
-            (Method::Post, ["sessions", id, "prompt"]) => self.prompt(id, request, out).await,
+            (Method::Post, ["sessions", id]) => self.update(id, request, out).await,
+            (Method::Delete, ["sessions", id]) | (Method::Post, ["sessions", id, "delete"]) => {
+                self.remove(id, out).await
+            }
+            (Method::Post, ["sessions", id, "prompt" | "turns"]) => {
+                self.turn(id, request, out, sink).await
+            }
+            (Method::Get, ["sessions", id, "turns"]) => self.turns(id, query, out).await,
+            (Method::Get, ["sessions", id, "turns", turn]) => self.one_turn(id, turn, out).await,
+            (Method::Post, ["sessions", id, "turns", turn, "cancel"]) => {
+                self.cancel_turn(id, turn, out).await
+            }
+            (Method::Get, ["sessions", id, "usage"]) => self.session_usage(id, out).await,
             (Method::Post, ["sessions", id, "cancel"]) => self.cancel(id, out).await,
-            (Method::Get, ["sessions", id, "events"]) => self.events(id, query, out).await,
+            (Method::Get, ["sessions", id, "events"]) => {
+                self.events_or_stream(id, query, request, out, sink).await
+            }
             (Method::Post, ["automations"]) => self.automate(host, request, out).await,
             (Method::Get, ["automations"]) => self.automations(query, out).await,
-            (Method::Post, ["automations", id, "delete"]) => self.delete(id, out).await,
+            (Method::Post, ["automations", id, "delete"])
+            | (Method::Delete, ["automations", id]) => self.delete(id, out).await,
             (Method::Post, ["automations", id, "pause"]) => self.pause(id, out).await,
             (Method::Post, ["automations", id, "resume"]) => self.resume(id, out).await,
             (Method::Get, ["automations", id, "runs"]) => self.runs(id, out).await,
@@ -1041,73 +1115,14 @@ impl Engine {
         Some(answer)
     }
 
-    async fn create(
-        &self,
-        host: &dyn Host,
-        request: &Request<'_>,
-        out: &mut Out,
-    ) -> Result<u16, Fault> {
-        let parsed = parsed(request.body)?;
-        let (scope, harness, model) = selection(host, &parsed)?;
-        let part = host.partition(&scope).to_string();
-        let rows = self
-            .query(
-                "nanocloud_session_new",
-                SESSION_NEW,
-                &[&scope, &part, &harness, &model],
-            )
-            .await?;
-        let id = rows
-            .first()
-            .map(|row| cell(row, 0))
-            .transpose()?
-            .ok_or(Fault::Store)?;
-        reply(
-            out,
-            &json!({ "id": id, "scope": scope, "harness": harness, "model": model }),
-        )
-    }
-
-    async fn list(&self, query: &str, out: &mut Out) -> Result<u16, Fault> {
-        let scope = parameter(query, "scope").ok_or(Fault::Bad("scope"))?;
-        let limit = self.settings.page_rows.to_string();
-        let rows = self
-            .query("nanocloud_sessions", SESSION_SCOPE, &[&scope, &limit])
-            .await?;
-        let sessions = rows
-            .iter()
-            .map(|row| session(row))
-            .collect::<Result<Vec<_>, _>>()?;
-        reply(out, &json!({ "sessions": sessions }))
-    }
-
-    async fn show(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+    pub(crate) async fn show(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
         identifier(id)?;
         let rows = self.query("nanocloud_session", SESSION_ONE, &[id]).await?;
         let row = rows.first().ok_or(Fault::Missing)?;
         reply(out, &session(row)?)
     }
 
-    async fn prompt(&self, id: &str, request: &Request<'_>, out: &mut Out) -> Result<u16, Fault> {
-        identifier(id)?;
-        let parsed = parsed(request.body)?;
-        let prompt = parsed
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|prompt| !prompt.is_empty())
-            .ok_or(Fault::Bad("prompt"))?;
-        let rows = self
-            .query("nanocloud_session_prompt", PROMPT, &[id, prompt, "api"])
-            .await?;
-        let turn = rows
-            .first()
-            .map(|row| number(row, 0))
-            .transpose()?
-            .ok_or(Fault::Missing)?;
-        reply(out, &json!({ "id": id, "turn": turn }))
-    }
-
-    async fn cancel(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+    pub(crate) async fn cancel(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
         identifier(id)?;
         let rows = self
             .query("nanocloud_session_cancel", CANCEL, &[id])
@@ -1119,7 +1134,7 @@ impl Engine {
         reply(out, &json!({ "id": id, "cancelled": turns }))
     }
 
-    async fn events(&self, id: &str, query: &str, out: &mut Out) -> Result<u16, Fault> {
+    pub(crate) async fn events(&self, id: &str, query: &str, out: &mut Out) -> Result<u16, Fault> {
         identifier(id)?;
         let after: u64 = parameter(query, "after")
             .map(|after| after.parse().map_err(|_| Fault::Bad("after")))
@@ -1191,7 +1206,7 @@ impl Engine {
         out: &mut Out,
     ) -> Result<u16, Fault> {
         let parsed = parsed(request.body)?;
-        let (scope, harness, model) = selection(host, &parsed)?;
+        let (scope, harness, model) = selection(host, &parsed, &self.pi_providers)?;
         let prompt = parsed
             .get("prompt")
             .and_then(Value::as_str)
@@ -1385,7 +1400,7 @@ impl Engine {
         )
     }
 
-    async fn query(
+    pub(crate) async fn query(
         &self,
         name: &'static str,
         statement: &'static str,
@@ -1447,12 +1462,13 @@ impl Engine {
     }
 }
 
-enum Fault {
+pub(crate) enum Fault {
     Bad(&'static str),
     Conflict(&'static str),
     Missing,
     Store,
     Large,
+    Unavailable,
 }
 
 impl From<StoreError> for Fault {
@@ -1461,7 +1477,7 @@ impl From<StoreError> for Fault {
     }
 }
 
-fn answer(fault: Fault, out: &mut Out) -> u16 {
+pub(crate) fn answer(fault: Fault, out: &mut Out) -> u16 {
     out.clear();
     let (status, kind) = match fault {
         Fault::Bad(field) => (400, field),
@@ -1469,6 +1485,7 @@ fn answer(fault: Fault, out: &mut Out) -> u16 {
         Fault::Missing => (404, "not_found"),
         Fault::Store => (503, "store"),
         Fault::Large => (507, "response_bytes"),
+        Fault::Unavailable => (503, "backend_unavailable"),
     };
     if body::error(kind, out).is_err() {
         panic!("an error answer fits every output buffer");
@@ -1476,17 +1493,21 @@ fn answer(fault: Fault, out: &mut Out) -> u16 {
     status
 }
 
-fn reply(out: &mut Out, value: &Value) -> Result<u16, Fault> {
+pub(crate) fn reply(out: &mut Out, value: &Value) -> Result<u16, Fault> {
     out.clear();
     out.text(&value.to_string()).map_err(|_| Fault::Large)?;
     Ok(200)
 }
 
-fn parsed(bytes: &[u8]) -> Result<Value, Fault> {
+pub(crate) fn parsed(bytes: &[u8]) -> Result<Value, Fault> {
     serde_json::from_slice(bytes).map_err(|_| Fault::Bad("body"))
 }
 
-fn selection(host: &dyn Host, parsed: &Value) -> Result<(String, String, String), Fault> {
+pub(crate) fn selection(
+    host: &dyn Host,
+    parsed: &Value,
+    pi_providers: &[&str],
+) -> Result<(String, String, String), Fault> {
     let scope = parsed
         .get("scope")
         .and_then(Value::as_str)
@@ -1496,26 +1517,30 @@ fn selection(host: &dyn Host, parsed: &Value) -> Result<(String, String, String)
         .get("harness")
         .and_then(Value::as_str)
         .unwrap_or("claude");
-    let family = HarnessFamily::from_str(harness).map_err(|_| Fault::Bad("harness"))?;
-    if !HarnessFamily::builtin().contains(&family) {
+    if !backends::NAMES.contains(&harness) {
         return Err(Fault::Bad("harness"));
     }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_owned(),
-        None => family
-            .models()
-            .next()
+        None => backends::catalog(harness, pi_providers)
+            .first()
+            .and_then(|model| model.get("id"))
+            .and_then(Value::as_str)
             .ok_or(Fault::Bad("model"))?
-            .model
-            .to_string(),
+            .to_owned(),
     };
-    ModelSelection::new(family, model.clone())
-        .validate()
-        .map_err(|_| Fault::Bad("model"))?;
+    if model.is_empty() || model.len() > ID_BYTES_MAX {
+        return Err(Fault::Bad("model"));
+    }
+    if backends::strict(harness) {
+        ModelSelection::new(HarnessFamily::new(harness), model.clone())
+            .validate()
+            .map_err(|_| Fault::Bad("model"))?;
+    }
     Ok((scope.to_owned(), harness.to_owned(), model))
 }
 
-fn identifier(id: &str) -> Result<(), Fault> {
+pub(crate) fn identifier(id: &str) -> Result<(), Fault> {
     if id.is_empty()
         || id.len() > ID_BYTES_MAX
         || !id
@@ -1527,7 +1552,7 @@ fn identifier(id: &str) -> Result<(), Fault> {
     Ok(())
 }
 
-fn parameter(query: &str, name: &str) -> Option<String> {
+pub(crate) fn parameter(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         (key == name).then(|| decode(value))
@@ -1562,7 +1587,7 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn outcome(state: &str, cancel: bool) -> &str {
+pub(crate) fn outcome(state: &str, cancel: bool) -> &str {
     match (state, cancel) {
         ("started", false) => "running",
         ("queued" | "started", true) => "cancelling",
@@ -1571,7 +1596,7 @@ fn outcome(state: &str, cancel: bool) -> &str {
     }
 }
 
-fn session(row: &[Option<String>]) -> Result<Value, Fault> {
+pub(crate) fn session(row: &[Option<String>]) -> Result<Value, Fault> {
     let state = match cell(row, 9)? {
         "started" => "running",
         other => other,
@@ -1592,10 +1617,31 @@ fn session(row: &[Option<String>]) -> Result<Value, Fault> {
     if state == "failed" && !error.is_empty() {
         session["error"] = Value::from(error);
     }
+    let title = cell(row, 11)?;
+    session["title"] = if title.is_empty() {
+        Value::Null
+    } else {
+        Value::from(title)
+    };
+    let thinking = cell(row, 12)?;
+    session["thinking"] = if thinking.is_empty() {
+        Value::Null
+    } else {
+        Value::from(thinking)
+    };
+    session["deleted_ms"] = cell(row, 13)?.parse::<u64>().ok().into();
+    session["usage"] = json!({
+        "turns": number(row, 14)?,
+        "input_tokens": number(row, 15)?,
+        "cached_input_tokens": number(row, 16)?,
+        "output_tokens": number(row, 17)?,
+        "reasoning_output_tokens": number(row, 18)?,
+        "cost_nano_usd": cell(row, 19)?.parse::<u64>().ok(),
+    });
     Ok(session)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -1732,9 +1778,10 @@ impl sessions::Platform for Engine {
         host: &'a dyn Host,
         request: &'a Request<'a>,
         out: &'a mut Out,
+        sink: &'a mut Sink<'_>,
     ) -> Boxed<'a, Option<u16>> {
         Box::pin(async move {
-            match self.api(host, request, out).await? {
+            match self.api(host, request, out, sink).await? {
                 Ok(status) => Some(status),
                 Err(fault) => Some(answer(fault, out)),
             }

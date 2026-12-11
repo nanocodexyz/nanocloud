@@ -16,6 +16,8 @@ pub const RESPONSE_HEAD_BYTES_MAX: usize = 160;
 const FORWARDED: &str = "x-forwarded";
 const HEAD_END: &[u8] = b"\r\n\r\n";
 const DIGITS_U64: usize = 20;
+pub const STREAMED: u16 = 0;
+pub const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-store\r\nconnection: close\r\n\r\n";
 const NAMED: [&str; 4] = [
     "authorization",
     "accept",
@@ -56,6 +58,19 @@ pub struct Request<'a> {
     pub path: &'a str,
     pub body: &'a [u8],
     pub authorization: &'a str,
+    pub accept: &'a str,
+    pub idempotency: &'a str,
+    pub last_event: &'a str,
+}
+
+pub struct Sink<'a> {
+    stream: &'a mut TcpStream,
+}
+
+impl Sink<'_> {
+    pub async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes).await
+    }
 }
 
 struct Message {
@@ -607,7 +622,7 @@ impl Conn {
         }))
     }
 
-    pub fn split(&mut self, frame: &Frame) -> (Request<'_>, &mut Out) {
+    pub fn split(&mut self, frame: &Frame) -> (Request<'_>, &mut Out, Sink<'_>) {
         let input = &self.input;
         let text = |range: &Range<usize>| {
             let Ok(text) = std::str::from_utf8(&input[range.clone()]) else {
@@ -622,8 +637,17 @@ impl Conn {
             path: text(&frame.path),
             body: &input[frame.body.clone()],
             authorization: text(&frame.named[0]),
+            accept: text(&frame.named[1]),
+            idempotency: text(&frame.named[2]),
+            last_event: text(&frame.named[3]),
         };
-        (request, &mut self.output)
+        (
+            request,
+            &mut self.output,
+            Sink {
+                stream: &mut self.stream,
+            },
+        )
     }
 
     pub async fn respond(&mut self, status: u16, close: bool) -> io::Result<()> {

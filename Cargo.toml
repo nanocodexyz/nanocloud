@@ -31,6 +31,8 @@ nanocode-agent = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8
 nanocode-agent-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
 nanocode-backend-claude = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
 nanocode-backend-codex = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
+nanocode-backend-antigravity = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
+nanocode-backend-pi = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
 nanocode-gatelog = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
 nanocode-gates = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
 nanocode-sys = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
