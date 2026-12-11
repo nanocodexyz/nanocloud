@@ -76,7 +76,7 @@ A session is one agent conversation on one backend and model. A turn is one prom
 | GET | `/v1/sessions/{id}/usage` | | `{"id","harness","model","usage"}` |
 | GET | `/v1/usage?scope=S&since=MS&until=MS` | | `{"models":[{"harness","model",…totals}],"total"}` over turns that ended in `[since, until)` |
 
-`harness` defaults to `claude` and `model` to the backend's first model. `thinking` is a nanocode thinking level (`low`, `medium`, `high`, …); `instructions` are added to the agent's own system prompt.
+`harness` defaults to the server's `harness=` setting (`claude` when unset) and `model` to that harness's entry in `models=HARNESS:MODEL,...` (for example `models=codex:gpt-6.2-astra`), else the backend's default model. `thinking` is a nanocode thinking level (`low`, `medium`, `high`, …); `instructions` are added to the agent's own system prompt.
 
 A session is `{"id","scope","harness","model","title","thinking","created_ms","epoch","node","turns","events","state","error"?,"deleted_ms","usage"}`, where `state` is `queued` or `running` while a turn waits or runs, `failed` when the latest turn failed, else `idle`. A turn is `{"session","turn","request_id","origin","state","prompt","created_ms","started_ms","ended_ms","final_message","error","usage"}`, with `state` one of `queued`, `running`, `cancelling`, `done`, `failed`, `cancelled`. `usage` is `{"input_tokens","cached_input_tokens","cache_write_input_tokens","output_tokens","reasoning_output_tokens","total_tokens","cost_nano_usd"}` as the backend reported it, and a session's or `/v1/usage`'s totals sum it over turns (`cost_nano_usd` is `null` when no turn was priced).
 

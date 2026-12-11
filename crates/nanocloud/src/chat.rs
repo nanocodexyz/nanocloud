@@ -211,7 +211,7 @@ impl Engine {
         if !model.is_empty() {
             chosen["model"] = Value::from(model);
         }
-        let (_, harness, model) = selection(host, &chosen, &self.pi_providers)?;
+        let (_, harness, model) = selection(host, &chosen, &self.pi_providers, &self.settings)?;
         Ok((harness, model))
     }
 

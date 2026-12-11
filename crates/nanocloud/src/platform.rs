@@ -139,6 +139,8 @@ pub struct Settings {
     pub wait_ms_max: u64,
     pub page_rows: usize,
     pub fires_max: usize,
+    pub harness: String,
+    pub models: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -1267,7 +1269,7 @@ impl Engine {
         out: &mut Out,
     ) -> Result<u16, Fault> {
         let parsed = parsed(request.body)?;
-        let (scope, harness, model) = selection(host, &parsed, &self.pi_providers)?;
+        let (scope, harness, model) = selection(host, &parsed, &self.pi_providers, &self.settings)?;
         let prompt = parsed
             .get("prompt")
             .and_then(Value::as_str)
@@ -1581,6 +1583,7 @@ pub(crate) fn selection(
     host: &dyn Host,
     parsed: &Value,
     pi_providers: &[&str],
+    settings: &Settings,
 ) -> Result<(String, String, String), Fault> {
     let scope = parsed
         .get("scope")
@@ -1590,13 +1593,16 @@ pub(crate) fn selection(
     let harness = parsed
         .get("harness")
         .and_then(Value::as_str)
-        .unwrap_or("claude");
+        .unwrap_or(&settings.harness);
     if !backends::NAMES.contains(&harness) {
         return Err(Fault::Bad("harness"));
     }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_owned(),
-        None => backends::default_model(harness, pi_providers).ok_or(Fault::Bad("model"))?,
+        None => match settings.models.iter().find(|(named, _)| named == harness) {
+            Some((_, model)) => model.clone(),
+            None => backends::default_model(harness, pi_providers).ok_or(Fault::Bad("model"))?,
+        },
     };
     if model.is_empty() || model.len() > ID_BYTES_MAX {
         return Err(Fault::Bad("model"));

@@ -143,7 +143,13 @@ impl Engine {
                 let mut entry = json!({
                     "id": harness,
                     "available": self.available(harness),
-                    "default_model": backends::default_model(harness, &self.pi_providers),
+                    "default_model": self
+                        .settings
+                        .models
+                        .iter()
+                        .find(|(named, _)| named == harness)
+                        .map(|(_, model)| model.clone())
+                        .or_else(|| backends::default_model(harness, &self.pi_providers)),
                     "models": models,
                     "any_model": !backends::strict(harness),
                 });
@@ -202,7 +208,7 @@ impl Engine {
         sink: &mut Sink<'_>,
     ) -> Result<u16, Fault> {
         let body = parsed(request.body)?;
-        let (scope, harness, model) = selection(host, &body, &self.pi_providers)?;
+        let (scope, harness, model) = selection(host, &body, &self.pi_providers, &self.settings)?;
         if !self.available(&harness) {
             return Err(Fault::Unavailable);
         }
