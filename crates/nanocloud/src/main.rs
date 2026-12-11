@@ -17,7 +17,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -119,6 +119,43 @@ pub fn cpus() -> Result<u64, String> {
     std::thread::available_parallelism()
         .map(|cpus| cpus.get() as u64)
         .map_err(|error| format!("the CPUs this process may use: {error}"))
+}
+
+fn memory() -> Result<u64, String> {
+    if let Ok(limit) = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        && let Ok(bytes) = limit.trim().parse::<u64>()
+    {
+        return Ok(bytes);
+    }
+    let info = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|error| format!("the machine's memory: {error}"))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|total| total.trim().strip_suffix(" kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+        .ok_or_else(|| "the machine's memory: /proc/meminfo has no MemTotal".to_owned())
+}
+
+fn folds_bytes(options: &Options, settings: &replica::Settings) -> Result<usize, String> {
+    let bytes = match options.text("folds_bytes") {
+        Some(_) => options.number("folds_bytes", 0)?,
+        None => {
+            let buffers = (settings.connections_max + settings.forwards_max) as u64
+                * (settings.input_bytes() + settings.output_bytes()) as u64;
+            let hands = options.number("hands_memory", 0)?;
+            memory()?.checked_sub(buffers + hands).ok_or_else(|| {
+                format!(
+                    "folds_bytes: the machine's memory holds no folds beside buffers={buffers} and hands_memory={hands}"
+                )
+            })?
+        }
+    };
+    let bytes = usize::try_from(bytes).map_err(|_| "folds_bytes does not fit".to_owned())?;
+    if bytes == 0 {
+        return Err("folds_bytes must be positive".to_owned());
+    }
+    Ok(bytes)
 }
 
 fn files() -> Result<u64, String> {
@@ -311,7 +348,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         renew_deadline_ms: options.number("renew_deadline_ms", lease_ms / 10)?,
         batch: size("batch", PART_ROWS_MAX)?,
         queue: size("queue", 4_096)?,
-        folds_max: size("folds_max", 1_024)?,
+        folds_bytes: 0,
         connections_max,
         forwards_max,
         forward_idle: size("forward_idle", forwards_max as u64)?,
@@ -322,6 +359,10 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             size("platform_bytes", 65_536)?
         },
         limits,
+    };
+    let settings = replica::Settings {
+        folds_bytes: folds_bytes(options, &settings)?,
+        ..settings
     };
     if settings.renew_ms + 2 * settings.renew_deadline_ms >= lease_ms {
         return Err("renew_ms + 2 * renew_deadline_ms must stay under lease_ms".to_owned());

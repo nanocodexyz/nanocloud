@@ -9,7 +9,7 @@ use std::{
 
 use nanocode_executor::TcpStream;
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
-use nanocode_sync::{OnceCell, Slot};
+use nanocode_sync::Slot;
 
 pub const HEAD_BYTES_MAX: usize = 8 * 1024;
 pub const RESPONSE_HEAD_BYTES_MAX: usize = 160;
@@ -58,27 +58,18 @@ struct Buffers {
     output: Box<[u8]>,
 }
 
-type Segment<T> = OnceCell<Box<[Slot<T>]>>;
-
 pub struct Shelf<T> {
-    segments: Box<[Segment<T>]>,
+    slots: Box<[Slot<T>]>,
     capacity: usize,
     high: AtomicUsize,
     held: AtomicUsize,
 }
 
-const fn segment(index: usize) -> (usize, usize) {
-    let place = index + 1;
-    let segment = (usize::BITS - 1 - place.leading_zeros()) as usize;
-    (segment, place - (1 << segment))
-}
-
 impl<T> Shelf<T> {
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "a shelf holds at least one value");
-        let segments = segment(capacity - 1).0 + 1;
         Self {
-            segments: (0..segments).map(|_| OnceCell::new()).collect(),
+            slots: (0..capacity).map(|_| Slot::default()).collect(),
             capacity,
             high: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
@@ -86,16 +77,7 @@ impl<T> Shelf<T> {
     }
 
     fn slot(&self, index: usize) -> &Slot<T> {
-        let (at, offset) = segment(index);
-        let cell = &self.segments[at];
-        if let Some(slots) = cell.get() {
-            return &slots[offset];
-        }
-        drop(cell.set((0..1usize << at).map(|_| Slot::default()).collect()));
-        let Some(slots) = cell.get() else {
-            panic!("a shelf segment is set once filled");
-        };
-        &slots[offset]
+        &self.slots[index]
     }
 
     pub fn take(&self) -> Option<T> {

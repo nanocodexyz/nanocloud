@@ -85,6 +85,9 @@ impl Platform for Mock {
     }
 }
 
+const FOLDS_BYTES_MIN: u64 = 1;
+const FOLDS_BYTES_MAX: u64 = 1_024;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub servers: usize,
@@ -98,6 +101,7 @@ pub struct Config {
     pub faults: world::Faults,
     pub page: usize,
     pub skews_ms: Vec<u64>,
+    pub folds_bytes: usize,
 }
 
 impl Config {
@@ -130,6 +134,7 @@ impl Config {
                     }
                 })
                 .collect(),
+            folds_bytes: rng.range(FOLDS_BYTES_MIN, FOLDS_BYTES_MAX) as usize,
         }
     }
 
@@ -227,7 +232,7 @@ fn settings(config: &Config, node: Node) -> replica::Settings {
         chaos: false,
         batch: 64,
         queue: 256,
-        folds_max: 64,
+        folds_bytes: config.folds_bytes,
         connections_max: 24,
         forwards_max: 8,
         forward_idle: 4,

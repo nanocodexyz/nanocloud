@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -43,7 +43,7 @@ pub struct Settings {
     pub chaos: bool,
     pub batch: usize,
     pub queue: usize,
-    pub folds_max: usize,
+    pub folds_bytes: usize,
     pub connections_max: usize,
     pub forwards_max: usize,
     pub forward_idle: usize,
@@ -312,6 +312,7 @@ impl Counters {
             ("hands_open", shared.hands.opened() as u64),
             ("hands_running", shared.hands.running() as u64),
             ("buffer_bytes", shared.buffers.bytes() as u64),
+            ("fold_bytes", shared.resident.load(Ordering::Relaxed) as u64),
         ];
         for (name, value) in gauges {
             out.text("# TYPE nanocloud_")?;
@@ -363,6 +364,7 @@ pub struct Shared {
     outbound: Arc<Pool>,
     commands: mpsc::Sender<Command>,
     draining: AtomicBool,
+    resident: AtomicUsize,
     beat: Atom<Option<Instant>>,
     counters: Counters,
     hands: Hands,
@@ -437,6 +439,7 @@ pub async fn serve(
         outbound,
         commands,
         draining: AtomicBool::new(false),
+        resident: AtomicUsize::new(0),
         beat: Atom::new(None),
         counters: Counters::default(),
         settings,
@@ -1043,14 +1046,14 @@ const LEAVE: &str = "DELETE FROM nanocloud_member WHERE node = $1::text";
 fn start(shared: &Arc<Shared>, part: Partition, epoch: u64, since: Instant) -> Owner {
     let (work, inbox) = mpsc::channel(shared.settings.queue);
     let view: View = Arc::default();
-    let bound = shared.settings.folds_max + shared.settings.batch;
     let owning = Owning {
         shared: Arc::clone(shared),
         part,
         epoch,
         view: Arc::clone(&view),
         folds: BTreeMap::new(),
-        order: VecDeque::with_capacity(bound),
+        order: VecDeque::new(),
+        bytes: 0,
     };
     shared.lanes[part.0 as usize % shared.lanes.len()].spawn(owning.run(inbox));
     Owner {
@@ -1068,6 +1071,26 @@ struct Owning {
     view: View,
     folds: BTreeMap<Arc<str>, Arc<Fold>>,
     order: VecDeque<Arc<str>>,
+    bytes: usize,
+}
+
+fn resident(scope: &str, fold: &Fold) -> usize {
+    size_of::<(Arc<str>, Arc<Fold>)>()
+        + size_of::<Fold>()
+        + scope.len()
+        + fold
+            .values
+            .iter()
+            .map(|(key, value)| size_of::<(Box<str>, Box<str>)>() + key.len() + value.len())
+            .sum::<usize>()
+}
+
+impl Drop for Owning {
+    fn drop(&mut self) {
+        self.shared
+            .resident
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 enum Next {
@@ -1191,6 +1214,7 @@ impl Owning {
                 });
             match folded {
                 Ok(fold) => {
+                    self.hold(resident(&scope, &fold));
                     self.folds.insert(Arc::clone(&scope), Arc::new(fold));
                     self.order.push_back(Arc::clone(&scope));
                     published.push(scope);
@@ -1204,27 +1228,46 @@ impl Owning {
         failed
     }
 
+    fn hold(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.shared.resident.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn release(&mut self, bytes: usize) {
+        assert!(
+            bytes <= self.bytes,
+            "an owner releases only fold bytes it holds"
+        );
+        self.bytes -= bytes;
+        self.shared.resident.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     fn evict(&mut self) {
         let mut evicted = Vec::new();
-        while self.folds.len() > self.shared.settings.folds_max {
+        while self.shared.resident.load(Ordering::Relaxed) > self.shared.settings.folds_bytes {
             let Some(scope) = self.order.pop_front() else {
-                panic!("every resident fold is in the load order");
+                break;
             };
-            if self.folds.remove(&scope).is_some() {
-                Counters::bump(&self.shared.counters.evictions);
-                evicted.push(scope);
-            }
+            let Some(fold) = self.folds.remove(&scope) else {
+                panic!("every scope in the load order is resident");
+            };
+            self.release(resident(&scope, &fold));
+            Counters::bump(&self.shared.counters.evictions);
+            evicted.push(scope);
         }
         self.publish(&evicted);
-        assert!(
-            self.order.len() <= self.shared.settings.folds_max + self.shared.settings.batch,
-            "the load order stays bounded"
+        assert_eq!(
+            self.order.len(),
+            self.folds.len(),
+            "the load order holds each resident fold once"
         );
     }
 
     fn forget(&mut self, scope: &Arc<str>) {
-        self.folds.remove(scope);
-        self.order.retain(|kept| kept != scope);
+        if let Some(fold) = self.folds.remove(scope) {
+            self.release(resident(scope, &fold));
+            self.order.retain(|kept| kept != scope);
+        }
     }
 
     fn publish(&self, scopes: &[Arc<str>]) {
@@ -1348,6 +1391,7 @@ impl Owning {
                         panic!("a committed scope stays loaded");
                     };
                     let fold = Arc::make_mut(fold);
+                    let before = resident(&append.scope, fold);
                     for (seq, body) in &append.rows {
                         if let Err(error) = fold.apply(*seq, body, &limits) {
                             panic!("an admitted append folds: {error:?}");
@@ -1357,6 +1401,9 @@ impl Owning {
                         fold.head <= limits.scope_rows_max,
                         "an admitted scope stays within scope_rows_max"
                     );
+                    let after = resident(&append.scope, fold);
+                    self.release(before);
+                    self.hold(after);
                     rows += append.rows.len() as u64;
                 }
                 Verdict::Conflict => {
