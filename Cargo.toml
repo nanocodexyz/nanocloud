@@ -10,46 +10,46 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
-nanocode-bytes = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-digest = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-durability-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-io = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-scope = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-turnlog = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-tui = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-kube = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-shell = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-workspace = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-workspace-fs = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-tool-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-agent = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1", default-features = false }
-nanocode-agent-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-backend-claude = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-backend-codex = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-backend-antigravity = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-backend-pi = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-gatelog = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-gates = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-nanocode-sys = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
+nanocode-bytes = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-digest = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-durability-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-http = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-io = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-scope = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-sync = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-turnlog = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-tui = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-kube = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-shell = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-workspace = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-workspace-fs = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-tool-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-agent = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72", default-features = false }
+nanocode-agent-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-backend-claude = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-backend-codex = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-backend-antigravity = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-backend-pi = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-gatelog = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-gates = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-sys = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 serde_json = "1"
 
 [patch.crates-io]
-serde_derive = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-serde = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-serde_core = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-serde_json = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-rustls-platform-verifier = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-graviola = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-rustls = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-rustls-pki-types = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-rustls-webpki = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-itoa = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
-memchr = { git = "https://github.com/nanocodexyz/nanocode", rev = "377b8b934bdb5fab0e5fd88e90392a774b4890d1" }
+serde_derive = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+serde = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+serde_core = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+serde_json = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+rustls-platform-verifier = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+graviola = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+rustls = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+rustls-pki-types = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+rustls-webpki = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+itoa = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+memchr = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 
 [profile.release]
 debug = "line-tables-only"
