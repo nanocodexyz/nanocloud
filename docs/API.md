@@ -1,6 +1,6 @@
 # nanocloud API
 
-Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, OpenAI-compatible chat completions, workspace files, webhooks, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
+Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, OpenAI-compatible chat completions, workspace files, subagents, webhooks, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
 
 ## Authentication
 
@@ -40,6 +40,7 @@ With `platform=1` a replica runs sessions on every nanocode backend it has a log
 | Backend | File | Keys |
 |---|---|---|
 | `claude` | `claude.json` | Claude Code's `~/.claude/.credentials.json` |
+| `claude` | `claude_api.json` | `{"ANTHROPIC_API_KEY"}` with an optional `ANTHROPIC_BASE_URL`; used instead of `claude.json` when present |
 | `codex` | `codex.json` | Codex's `~/.codex/auth.json` |
 | `antigravity` | `antigravity.json` | `{"GEMINI_API_KEY"}` or `{"AGY_LLM_GATEWAY_URL"}` |
 | `pi` | `pi.json` | any of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, each with an optional `*_BASE_URL` |
@@ -163,6 +164,33 @@ curl -s "$NC/v1/scopes/demo/files/content?path=notes/todo.md" -H "authorization:
 curl -s -X DELETE "$NC/v1/scopes/demo/files?path=notes" -H "authorization: Bearer $KEY"
 ```
 
+## Subagents
+
+A `claude` session's agent can start subagents inside its session with nanocode's own tools (`spawn_agent`, `send_agent_message`, `list_agents`, `wait_agent`, `interrupt_agent`, `close_agent`). Their state lives in the session's durable log beside the agent's own, so a session that went idle and reopens still lists them. Subagents report back to the agent: a result that arrives after a turn ended waits for the agent's next turn, and only queued turns start turns. A session stays open while any of its subagents runs, past `session_idle_ms`, and when a node stops driving a session (shutdown, or the scope moving away) it cancels the session's running subagents. Sessions on the other backends have no subagent tools yet: the durable log reads model responses in Claude's format, so a subagent a `claude` session starts on another backend fails at its first tool call with a durability error in its status.
+
+These routes act on them from outside while the session is open (during a turn and until it goes idle), on the node holding the session (another node forwards the request there); a session that is not open answers 409 `session_idle`. `agent_id` is the number nanocode gives each subagent, `1` for the first.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| GET | `/v1/sessions/{id}/subagents?after=AGENT&limit=N` | | `{"session","agents":[{"agent_id","role","task","parent_agent_id","status":{"state",…},"last_output"?,"model"?,…}],"next"}`, in `agent_id` order; `next` is the `after` of the next page |
+| GET | `/v1/sessions/{id}/subagents/{agent_id}` | | one entry of that list |
+| POST | `/v1/sessions/{id}/subagents/{agent_id}/messages` | `{"message","priority"?}` | the receipt `{"message_id","thread_id","from","to_agent_id","disposition"}`; `priority` `urgent` steers its running turn, `deferred` (the default) queues behind it |
+| POST | `/v1/sessions/{id}/subagents/{agent_id}/interrupt` | | `{"agents":[…]}`: the subagent and its descendants, interrupted |
+| POST | `/v1/sessions/{id}/subagents/{agent_id}/close` | | `{"agents":[…]}`: the subagent and its descendants, closed |
+| POST | `/v1/sessions/{id}/subagents/{agent_id}/side_question` | `{"question"}` | `{"agent_id","answer"}`: an answer from its last completed turn that leaves its work alone |
+
+`state` is one of `pending`, `running`, `completed` (with `output`), `interrupted`, `failed` (with `error`), `closing` or `closed`. nanocode refusing a request (an unknown `agent_id`, a closed subagent) answers 409 `{"error":"subagent","message"}`.
+
+```sh
+curl -s -X POST $NC/v1/sessions/$SID/turns -H "authorization: Bearer $KEY" \
+  -d '{"prompt":"Spawn a subagent that benchmarks zlib, bz2 and lzma, then report."}'
+curl -s $NC/v1/sessions/$SID/subagents -H "authorization: Bearer $KEY"
+# {"session":"019…","agents":[{"agent_id":1,"role":"benchmarker","task":"…","parent_agent_id":null,"status":{"state":"running"},"can_message":true,"can_manage":true,…}],"next":null}
+curl -s -X POST $NC/v1/sessions/$SID/subagents/1/messages -H "authorization: Bearer $KEY" \
+  -d '{"message":"Stop after lzma","priority":"urgent"}'
+curl -s -X POST $NC/v1/sessions/$SID/subagents/1/interrupt -H "authorization: Bearer $KEY"
+```
+
 ## Webhooks
 
 An automation's `hook` is an inbound webhook: `POST /v1/hooks/{hook}` needs no API key (the 32-character hook is the secret), appends its request body to the automation's prompt after a blank line and queues it as the next turn of the automation's session, answering `{"session","turn"}`, or 409 `paused` while the automation is paused. Point GitHub, Linear or any service that posts on events at it, and follow the turn with the session's event stream. The README's Automations section has the rest of the automation routes.
@@ -180,6 +208,6 @@ curl -s -X POST $NC/v1/hooks/$H -d '{"action":"opened","title":"Crash on start"}
 
 ## Errors and pagination
 
-Every error is a JSON body `{"error":"<kind>"}` with its status: 400 names the bad field (`scope`, `harness`, `model`, `prompt`, `thinking`, `limit`, `idempotency_key`, `body`, for chat completions `messages`, `tools`, `n`, `stream`, `reasoning_effort`, for files `path`, `content`, `content_base64`), 401 `unauthorized` or `invalid_api_key`, 403 `admin_only`, 404 `not_found`, 409 `deleted`, `turn_ended`, `request_in_flight`, `not_a_file` or `paused`, 502 `turn_failed`, 503 `backend_unavailable`, `store`, `hand` or `not_owner`, 504 `timeout`, 507 `response_bytes`.
+Every error is a JSON body `{"error":"<kind>"}` with its status: 400 names the bad field (`scope`, `harness`, `model`, `prompt`, `thinking`, `limit`, `idempotency_key`, `body`, for chat completions `messages`, `tools`, `n`, `stream`, `reasoning_effort`, for files `path`, `content`, `content_base64`, for subagents `agent_id`, `message`, `priority`, `question`), 401 `unauthorized` or `invalid_api_key`, 403 `admin_only`, 404 `not_found`, 409 `deleted`, `turn_ended`, `request_in_flight`, `not_a_file`, `paused`, `session_idle` or `subagent` (with `message`), 502 `turn_failed`, 503 `backend_unavailable`, `store`, `hand` or `not_owner`, 504 `timeout`, 507 `response_bytes`.
 
 Lists page with a cursor: each answer carries `next`, `null` once a page comes back short, which the next request passes as `before` (sessions, keys) or `after` (turns, events). `limit` is at most `events_page` (64).

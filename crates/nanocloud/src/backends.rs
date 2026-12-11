@@ -5,6 +5,7 @@ use nanocode_agent::{
     durability::CheckpointFormat,
 };
 use nanocode_backend_antigravity::{AntigravityHarness, Endpoint};
+use nanocode_backend_claude::ClaudeClient;
 use nanocode_backend_pi::{
     AnthropicEndpoint, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_GOOGLE_BASE_URL,
     DEFAULT_OPENAI_BASE_URL, GoogleEndpoint, OpenAiEndpoint, PiHarness,
@@ -15,6 +16,7 @@ use crate::platform::{Credentials, read_json};
 
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const PI: &str = "pi";
+const CLAUDE_API: &str = "claude_api";
 pub const NAMES: [&str; 4] = ["claude", "codex", ANTIGRAVITY, PI];
 const APP_DATA: &str = "nanocloud-antigravity";
 
@@ -78,6 +80,24 @@ fn lookup(values: &Value, name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+pub async fn claude_api(
+    credentials: &Credentials,
+    dir: Option<&PathBuf>,
+) -> Result<Option<ClaudeClient>, String> {
+    let Some(values) = settings(credentials, dir, CLAUDE_API).await? else {
+        return Ok(None);
+    };
+    let key =
+        lookup(&values, "ANTHROPIC_API_KEY").ok_or("claude_api.json has no ANTHROPIC_API_KEY")?;
+    let base = lookup(&values, "ANTHROPIC_BASE_URL")
+        .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned());
+    Ok(Some(ClaudeClient::new(
+        ClaudeClient::http_client(),
+        format!("{}/v1/messages", base.trim_end_matches('/')),
+        key,
+    )))
 }
 
 pub async fn open(credentials: &Credentials, dir: Option<&PathBuf>) -> Result<Opened, String> {

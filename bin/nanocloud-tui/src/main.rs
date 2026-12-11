@@ -14,8 +14,8 @@ use serde_json::Value;
 const USAGE: &str = "nanocloud-tui [--url URL] [--scope SCOPE] [--key KEY] [COMMAND]
 
   (no command)               open the terminal client on the scope's agent sessions and automations
-  login                      check the server and scope, save them, and save an API key if one is
-                             given (0600)
+  login                      check the server and scope, save them, and save the API key given
+                             with --key or typed at the prompt (0600)
   logout                     delete the saved API key
   whoami                     show which API key the server sees
   keys                       list API keys (admin keys only)
@@ -59,12 +59,18 @@ fn caller(me: &Value) -> String {
     }
 }
 
-fn login(config: config::Config) -> Result<String, String> {
+fn login(config: config::Config, given: Option<String>) -> Result<String, String> {
     let (url, scope) = (config.url, config.scope);
-    eprint!("API key for {url} (enter to keep the current one): ");
-    let _ = std::io::stderr().flush();
-    let typed = read_hidden().map_err(|error| error.to_string())?;
-    eprintln!();
+    let typed = match given {
+        Some(given) => given,
+        None => {
+            eprint!("API key for {url} (enter to keep the current one): ");
+            let _ = std::io::stderr().flush();
+            let typed = read_hidden().map_err(|error| error.to_string())?;
+            eprintln!();
+            typed
+        }
+    };
     let token = if typed.is_empty() {
         config.token
     } else {
@@ -178,13 +184,14 @@ fn main() -> ExitCode {
             }
         }
     }
+    let given = key.clone().filter(|key| !key.is_empty());
     let config = config::load(url, scope, key);
     let outcome = match words.split_first() {
         None => api::Api::new(&config.url, &config.scope, config.token)
             .and_then(|api| app::run(api).map_err(|error| error.to_string()))
             .map(|()| String::new()),
         Some((command, rest)) => match (command.as_str(), rest) {
-            ("login", []) => login(config),
+            ("login", []) => login(config, given),
             ("logout", []) => config::forget().map(|path| match path {
                 Some(path) => format!("deleted {path}"),
                 None => "no saved key".to_owned(),

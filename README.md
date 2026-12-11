@@ -69,7 +69,7 @@ Cron is five fields in UTC (`*`, numbers, ranges, lists and `/step`). The replic
 
 ## Credentials
 
-Claude and Codex sessions sign in with a Claude subscription and a ChatGPT (Codex) subscription, not API keys; Antigravity and Pi take API keys (`antigravity.json`, `pi.json`, see [docs/API.md](docs/API.md)). `credentials=DIR` (the chart mounts `platform.credentialsSecret` there) seeds Postgres from `DIR/claude.json` (Claude Code's `~/.claude/.credentials.json`) and `DIR/codex.json` (Codex's `~/.codex/auth.json`) when Postgres has none yet; after that Postgres is the source of truth. With `platform=1`, `serve` starts with a Claude login, a Codex login, both or neither, and logs which it has; a session of a harness with no login fails with `session.failed` naming the missing file. A replica refreshes an expiring token and writes the result back with a compare-and-swap on the credential's revision, so replicas never race two refreshes onto one rotating refresh token, and the others read the new one. Refreshing rotates the refresh token away from wherever the files were copied from, which then has to sign in again: give nanocloud a login of its own (`claude setup-token`, a separate `codex login`) rather than a copy of one in use.
+Claude and Codex sessions sign in with a Claude subscription and a ChatGPT (Codex) subscription (Claude also takes an Anthropic API key from `claude_api.json`); Antigravity and Pi take API keys (`antigravity.json`, `pi.json`, see [docs/API.md](docs/API.md)). `credentials=DIR` (the chart mounts `platform.credentialsSecret` there) seeds Postgres from `DIR/claude.json` (Claude Code's `~/.claude/.credentials.json`) and `DIR/codex.json` (Codex's `~/.codex/auth.json`) when Postgres has none yet; after that Postgres is the source of truth. With `platform=1`, `serve` starts with a Claude login, a Codex login, both or neither, and logs which it has; a session of a harness with no login fails with `session.failed` naming the missing file. A replica refreshes an expiring token and writes the result back with a compare-and-swap on the credential's revision, so replicas never race two refreshes onto one rotating refresh token, and the others read the new one. Refreshing rotates the refresh token away from wherever the files were copied from, which then has to sign in again: give nanocloud a login of its own (`claude setup-token`, a separate `codex login`) rather than a copy of one in use.
 
 ## Hands
 
@@ -125,7 +125,7 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata   
 ```sh
 cargo build --release -p nanocloud-tui
 target/release/nanocloud-tui --url http://127.0.0.1:8080 --scope demo
-target/release/nanocloud-tui login     # check the server and scope and save them (and an API key, if given)
+target/release/nanocloud-tui login     # check the server and scope and save them, with the API key from --key or the prompt
 target/release/nanocloud-tui whoami    # which key the server sees
 target/release/nanocloud-tui keys create ci   # mint an API key (admin keys only); also keys, keys revoke ID
 ```

@@ -30,6 +30,7 @@ nanocode-tool-host.workspace = true
 nanocode-http.workspace = true
 nanocode-agent.workspace = true
 nanocode-agent-host.workspace = true
+nanocode-subagents.workspace = true
 nanocode-backend-claude.workspace = true
 nanocode-backend-codex.workspace = true
 nanocode-backend-antigravity.workspace = true

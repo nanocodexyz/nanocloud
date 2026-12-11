@@ -36,6 +36,7 @@ use nanocode_durability_core::{
 };
 use nanocode_gates::GateStateStore;
 use nanocode_store_sql::PgSql;
+use nanocode_subagents::SubagentControl;
 use nanocode_sync::Atom;
 use nanocode_tool_host::{FunctionHandler, FunctionTool, ToolContext, Tools, embedded::HostFuture};
 use serde_json::{Value, json};
@@ -173,12 +174,15 @@ impl Drop for Routed {
     }
 }
 
-struct Live(Agent);
+struct Live(Agent, Option<SubagentControl>);
 
 impl sessions::Stop for Live {
     fn stop(&self) -> Boxed<'static, ()> {
-        let agent = self.0.clone();
+        let (agent, control) = (self.0.clone(), self.1.clone());
         Box::pin(async move {
+            if let Some(control) = control {
+                control.cancel_all(agent.session_id()).await;
+            }
             if let Err(error) = agent.shutdown().await {
                 eprintln!(
                     "nanocloud: session {} shutdown: {error}",
@@ -189,8 +193,11 @@ impl sessions::Stop for Live {
     }
 
     fn leave(&self) -> Boxed<'static, ()> {
-        let agent = self.0.clone();
+        let (agent, control) = (self.0.clone(), self.1.clone());
         Box::pin(async move {
+            if let Some(control) = control {
+                control.cancel_all(agent.session_id()).await;
+            }
             if let Err(error) = agent.disconnect().await {
                 eprintln!(
                     "nanocloud: session {} disconnect: {error}",
@@ -549,7 +556,10 @@ impl Engine {
             .map_err(|error| format!("credentials: {error}"))?
             .1
             .is_some();
-        let claude = if claude_stored {
+        let claude_api = backends::claude_api(&credentials, settings.credentials.as_ref()).await?;
+        let claude = if let Some(client) = claude_api {
+            Ok(client)
+        } else if claude_stored {
             let subscription = ClaudeSubscription::new(
                 Arc::clone(&credentials) as Arc<dyn ClaudeSubscriptionHost>,
                 CLAUDE_KEY,
@@ -561,7 +571,7 @@ impl Engine {
                 Arc::new(subscription),
             ))
         } else {
-            Err("no Claude login: put Claude Code's .credentials.json at claude.json in the credentials directory".to_owned())
+            Err("no Claude login: put Claude Code's .credentials.json at claude.json, or {\"ANTHROPIC_API_KEY\": ...} at claude_api.json, in the credentials directory".to_owned())
         };
         let seed = read_json(settings.credentials.as_ref(), "codex.json")?
             .map(|auth| codex_seed(&auth))
@@ -628,7 +638,11 @@ impl Engine {
             (claude, openai, antigravity, pi) => {
                 let mut builder = Nanocode::builder();
                 if let Ok(claude) = claude {
-                    builder = builder.claude(ClaudeHarness::new(claude).direct_tools_for(|_| true));
+                    builder = builder.claude(
+                        ClaudeHarness::new(claude)
+                            .direct_tools_for(|_| true)
+                            .direct_subagents(true),
+                    );
                 }
                 if let Ok(openai) = openai {
                     builder = builder.openai(CodexHarness::new(openai));
@@ -644,6 +658,7 @@ impl Engine {
                         .tools(tools)
                         .without_cua()
                         .runner_management(false)
+                        .without_subagent_continuation()
                         .thinking(Thinking::Low)
                         .durability(store.clone())
                         .gate_turns(Arc::clone(logs.facts()))
@@ -663,6 +678,20 @@ impl Engine {
             routes,
             me,
         }))
+    }
+
+    async fn subagents_running(&self, id: &str) -> bool {
+        match self.runtime.as_ref().and_then(Nanocode::subagents) {
+            Some(control) => control.running(id).await.is_some(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn live_subagents(&self, id: &str) -> Option<&SubagentControl> {
+        if !self.routes.read(|routes| routes.contains_key(id)) {
+            return None;
+        }
+        self.runtime.as_ref().and_then(Nanocode::subagents)
     }
 
     async fn emit(
@@ -866,7 +895,7 @@ impl Engine {
             }
             Err(error) => return Err(format!("open session: {error}")),
         };
-        let held = sessions::Held::new(Live(agent.clone()));
+        let held = sessions::Held::new(Live(agent.clone(), runtime.subagents().cloned()));
         let served = self.serve(&claimed, &agent, resumed).await;
         held.leave(matches!(served, Ok(true))).await;
         served.map(drop)
@@ -892,8 +921,9 @@ impl Engine {
             .await
             .map_err(|error| error.to_string())?;
             let Some(row) = rows.first() else {
-                claimed.turning.store(false, Ordering::Release);
-                if idle.elapsed() >= Duration::from_millis(self.settings.idle_ms) {
+                let delegating = self.subagents_running(&claimed.id).await;
+                claimed.turning.store(delegating, Ordering::Release);
+                if idle.elapsed() >= Duration::from_millis(self.settings.idle_ms) && !delegating {
                     agent
                         .flush()
                         .await
@@ -1114,6 +1144,16 @@ impl Engine {
                 self.cancel_turn(id, turn, out).await
             }
             (Method::Get, ["sessions", id, "usage"]) => self.session_usage(id, out).await,
+            (Method::Get, ["sessions", id, "subagents"]) => {
+                self.subagents(host, id, query, out).await
+            }
+            (Method::Get, ["sessions", id, "subagents", agent]) => {
+                self.subagent(host, id, agent, out).await
+            }
+            (Method::Post, ["sessions", id, "subagents", agent, action]) => {
+                self.steer_subagent(host, id, agent, action, request, out)
+                    .await
+            }
             (Method::Post, ["sessions", id, "cancel"]) => self.cancel(id, out).await,
             (Method::Get, ["sessions", id, "events"]) => {
                 self.events_or_stream(id, query, request, out, sink).await
@@ -1492,6 +1532,7 @@ pub(crate) enum Fault {
     Unavailable,
     Hand,
     Moved,
+    Subagent(String),
 }
 
 impl From<StoreError> for Fault {
@@ -1511,6 +1552,14 @@ pub(crate) fn answer(fault: Fault, out: &mut Out) -> u16 {
         Fault::Unavailable => (503, "backend_unavailable"),
         Fault::Hand => (503, "hand"),
         Fault::Moved => (503, "not_owner"),
+        Fault::Subagent(message) => {
+            let refused = json!({ "error": "subagent", "message": message });
+            if out.text(&refused.to_string()).is_ok() {
+                return 409;
+            }
+            out.clear();
+            (507, "response_bytes")
+        }
     };
     if body::error(kind, out).is_err() {
         panic!("an error answer fits every output buffer");

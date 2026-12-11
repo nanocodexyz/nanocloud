@@ -79,6 +79,7 @@ dependencies = [
  "nanocode-scope",
  "nanocode-shell",
  "nanocode-store-sql",
+ "nanocode-subagents",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tool-host",
@@ -126,6 +127,7 @@ dependencies = [
  "nanocode-gates",
  "nanocode-platform",
  "nanocode-process-contracts",
+ "nanocode-subagents",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -448,6 +450,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-board"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-board-fold",
+ "nanocode-cost-fold",
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-turnlog",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-board-fold"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-durability-core",
+ "nanocode-machine",
+ "nanocode-schema",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-bytes"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
@@ -528,6 +559,24 @@ version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
 dependencies = [
  "nanocode-sys",
+]
+
+[[package]]
+name = "nanocode-dispatch"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-board-fold",
+]
+
+[[package]]
+name = "nanocode-dispatcher"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-board",
+ "nanocode-dispatch",
+ "nanocode-platform",
 ]
 
 [[package]]
@@ -871,6 +920,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-schema"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "memchr",
+ "nanocode-compression",
+ "nanocode-sys",
+ "nanocode-url",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "nanocode-scope"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
@@ -911,6 +974,26 @@ dependencies = [
  "nanocode-sys",
  "nanocode-tls",
  "rustls",
+]
+
+[[package]]
+name = "nanocode-subagents"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-agent-core",
+ "nanocode-board",
+ "nanocode-dispatch",
+ "nanocode-dispatcher",
+ "nanocode-durability-core",
+ "nanocode-platform",
+ "nanocode-schema",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-trace",
+ "nanocode-turnlog",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

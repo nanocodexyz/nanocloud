@@ -67,7 +67,7 @@ pub(crate) fn streams(request: &Request<'_>, query: &str) -> bool {
     request.accept.contains(EVENT_STREAM) || parameter(query, "stream").as_deref() == Some("1")
 }
 
-fn counted(query: &str, name: &'static str, default: u64) -> Result<u64, Fault> {
+pub(crate) fn counted(query: &str, name: &'static str, default: u64) -> Result<u64, Fault> {
     parameter(query, name)
         .map(|value| value.parse().map_err(|_| Fault::Bad(name)))
         .transpose()

@@ -60,6 +60,7 @@ pub struct Settings {
 
 const HELD_ENTRY_BYTES: usize = 32;
 const ADMIN_BYTES: usize = 4096;
+const SESSION_PART: &str = "SELECT CAST(part AS TEXT) FROM nanocloud_session WHERE id = $1::text";
 
 impl Settings {
     pub fn input_bytes(&self) -> usize {
@@ -619,6 +620,9 @@ async fn route(
                     if let Some(part) = elsewhere(shared, request, path) {
                         return forward(shared, part, request, out).await;
                     }
+                    if let Some(part) = session_elsewhere(shared, request, path).await {
+                        return forward(shared, part, request, out).await;
+                    }
                     platform
                         .route(&**shared, request, out, sink)
                         .await
@@ -628,6 +632,45 @@ async fn route(
             },
         },
     }
+}
+
+async fn session_elsewhere(
+    shared: &Shared,
+    request: &Request<'_>,
+    path: &str,
+) -> Option<Partition> {
+    let (id, rest) = path.strip_prefix("v1/sessions/")?.split_once('/')?;
+    if request.forwarded
+        || !(rest == "subagents" || rest.starts_with("subagents/"))
+        || id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let rows = shared
+        .sql
+        .transaction(
+            "nanocloud_session_part",
+            &[SqlStatement {
+                sql: SESSION_PART,
+                params: vec![id],
+            }],
+        )
+        .await
+        .ok()?;
+    let part = rows
+        .into_iter()
+        .flatten()
+        .next()?
+        .into_iter()
+        .next()??
+        .parse::<u32>()
+        .ok()?;
+    sessions::Host::leased(shared, part)
+        .is_none()
+        .then_some(Partition(part))
 }
 
 fn elsewhere(shared: &Shared, request: &Request<'_>, path: &str) -> Option<Partition> {

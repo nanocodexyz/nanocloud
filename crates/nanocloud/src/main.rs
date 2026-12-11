@@ -13,6 +13,7 @@ mod platform;
 mod replica;
 mod sessions;
 mod shards;
+mod subagents;
 
 use std::{collections::BTreeMap, num::NonZeroU32, process::ExitCode, sync::Arc, time::Duration};
 
