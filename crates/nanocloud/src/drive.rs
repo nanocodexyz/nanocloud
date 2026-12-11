@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Options,
-    http::{Conn, Method, Pool},
+    http::{Conn, Method, Pool, Shelf},
     lanes, pg,
 };
 
@@ -97,6 +97,7 @@ struct Plan {
     replicas: Vec<String>,
     route: bool,
     owners: Vec<AtomicUsize>,
+    idle: Box<[Shelf<Conn>]>,
     route_every: Duration,
     parts: NonZeroU32,
     concurrency: u64,
@@ -226,7 +227,10 @@ fn planned(options: &Options) -> Result<Plan, String> {
         Some("owner") => true,
         Some(other) => return Err(format!("route={other}: expected any or owner")),
     };
+    let concurrency = options.number("concurrency", 20)?.max(1);
+    let idle_max = usize::try_from(concurrency).map_err(|_| "concurrency does not fit".to_owned())?;
     Ok(Plan {
+        idle: replicas.iter().map(|_| Shelf::new(idle_max)).collect(),
         replicas,
         route,
         owners: (0..parts.get())
@@ -234,7 +238,7 @@ fn planned(options: &Options) -> Result<Plan, String> {
             .collect(),
         route_every: millis("route_ms", 100)?,
         parts,
-        concurrency: options.number("concurrency", 20)?.max(1),
+        concurrency,
         scopes: options.number("scopes", 10_000)?.max(1),
         scope_first: options.number("scope_first", 0)?,
         seconds: options.number("seconds", 30)?,
@@ -782,16 +786,17 @@ async fn work(plan: Arc<Plan>, index: u64, started: Instant, until: Instant) -> 
     let mut rng = Rng(SEED_MIX ^ (index + 1).wrapping_mul(LANE_MIX));
     let mut target = usize::try_from(index).unwrap_or_default() % plan.replicas.len();
     let (mut conn, mut tally, mut made) = (None, Tally::default(), 0);
-    let mut conns: Vec<Option<Conn>> = plan.replicas.iter().map(|_| None).collect();
     while Instant::now() < until {
         let scope = plan.scope_first + rng.below(plan.scopes);
         if plan.route {
             let part = place(&format!("s{scope}"), plan.parts).0 as usize;
             let owner = plan.owners[part].load(Ordering::Relaxed);
             if owner != usize::MAX && owner != target {
-                conns[target] = conn.take();
+                if let Some(open) = conn.take() {
+                    drop(plan.idle[target].put(open));
+                }
                 target = owner;
-                conn = conns[target].take();
+                conn = plan.idle[target].take();
             }
         }
         let write = rng.below(100) < plan.writes;
@@ -911,6 +916,7 @@ async fn check(plan: &Plan, alive: &[String], lane: usize, scopes: &[(u64, Vec<A
         replicas: alive.to_vec(),
         route: false,
         owners: Vec::new(),
+        idle: Box::default(),
         route_every: plan.route_every,
         parts: plan.parts,
         concurrency: 1,
