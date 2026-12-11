@@ -18,7 +18,7 @@ use nanocode_durability_core::{Sql, SqlStatement};
 use nanocode_partitions::Partition;
 use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
-use nanocode_workspace_fs::{Caps, SqlStore, Store};
+use nanocode_workspace_fs::{Caps, SqlStore};
 
 const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= stream_ms_max= stream_keepalive_ms= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
@@ -250,6 +250,10 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
                 sql: MEMBERS_PRESENCE,
                 params: Vec::new(),
             },
+            SqlStatement {
+                sql: replica::HAND_FENCE_CREATE,
+                params: Vec::new(),
+            },
         ];
         if options.number("role_timeouts", 1)? != 0 {
             statements.extend(ROLE_TIMEOUTS.iter().map(|sql| SqlStatement {
@@ -473,13 +477,22 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             )
             .await
             .map_err(|error| format!("schema behind (run migrate): {error}"))?;
-        let workspaces: Option<Arc<dyn Store>> = match hands_sql {
+        let workspaces = match hands_sql {
             Some(sql) => {
                 let migrated = SqlStore::migrate(&*sql)
                     .await
                     .map_err(|error| format!("schema behind (run migrate): {error}"))?;
+                sql.transaction(
+                    "nanocloud_hand_fence_create",
+                    &[SqlStatement {
+                        sql: replica::HAND_FENCE_CREATE,
+                        params: Vec::new(),
+                    }],
+                )
+                .await
+                .map_err(|error| format!("hand fence table: {error}"))?;
                 let host: Arc<dyn Sql> = sql;
-                Some(Arc::new(SqlStore::open(host, &migrated)))
+                Some((host, migrated))
             }
             None => None,
         };

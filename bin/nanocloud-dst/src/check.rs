@@ -5,7 +5,7 @@ use std::{
 
 use nanocode_partitions::Partition;
 use serde_json::Value;
-use turnlog::parted::ModelParts;
+use turnlog::parted::{ModelParts, place};
 
 use crate::{
     sim::{Config, Kind, Op},
@@ -373,6 +373,44 @@ pub fn audit(
                     late.node, late.at_us
                 ));
             }
+        }
+    }
+
+    let (writes, claimed, lease_ms) = world::state(|state| {
+        (
+            state.writes.clone(),
+            state.claimed_us.clone(),
+            state.lease_ms,
+        )
+    });
+    for write in &writes {
+        if let Some(landed) = write.landed_us
+            && let Some(rerun) = executions.iter().find(|execution| {
+                execution.scope == write.scope
+                    && execution.epoch > write.epoch
+                    && execution.at_us < landed
+            })
+        {
+            fail(format!(
+                "I8 duplicate tool write: {} {} from n{} at epoch {} landed at {landed} us after n{} re-ran the step at epoch {} at {} us",
+                write.scope,
+                write.script,
+                write.node,
+                write.epoch,
+                rerun.node,
+                rerun.epoch,
+                rerun.at_us
+            ));
+        }
+        let part = place(&write.scope, config.count()).0;
+        if let Some(((_, epoch), at)) = claimed
+            .range((part, write.epoch + 1)..(part + 1, 0))
+            .find(|(_, at)| write.sent_us > **at + lease_ms * 1000)
+        {
+            fail(format!(
+                "I9 stale run kept going: n{} wrote {} {} at epoch {} at {} us, over a lease after part {part} moved to epoch {epoch} at {at} us",
+                write.node, write.scope, write.script, write.epoch, write.sent_us
+            ));
         }
     }
     failures

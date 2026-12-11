@@ -454,20 +454,31 @@ impl<S> PartStore for SqlParts<S> {
         grace_ms: u64,
     ) -> StoreFuture<'a, Result<Option<(u64, u64)>, StoreError>> {
         let me = self.node;
-        Box::pin(call(me, self.bound_ms, async move {
-            let claimed = self.model.claim_lease(part, node, ttl_ms, grace_ms).await?;
-            if let Some((epoch, _)) = claimed {
-                rt::note(format!("n{me} claims part {} epoch {epoch}", part.0));
-                let before = world::state(|state| state.claims.insert((part.0, epoch), me));
-                if before.is_some_and(|before| before != me) {
-                    world::violation(format!(
-                        "part {} epoch {epoch} claimed by n{me} and {before:?}",
-                        part.0
-                    ));
+        Box::pin(async move {
+            let claimed = call(me, self.bound_ms, async move {
+                let claimed = self.model.claim_lease(part, node, ttl_ms, grace_ms).await?;
+                if let Some((epoch, _)) = claimed {
+                    rt::note(format!("n{me} claims part {} epoch {epoch}", part.0));
+                    let now = rt::now_us();
+                    let before = world::state(|state| {
+                        state.claimed_us.insert((part.0, epoch), now);
+                        state.claims.insert((part.0, epoch), me)
+                    });
+                    if before.is_some_and(|before| before != me) {
+                        world::violation(format!(
+                            "part {} epoch {epoch} claimed by n{me} and {before:?}",
+                            part.0
+                        ));
+                    }
                 }
+                Ok(claimed)
+            })
+            .await?;
+            if let Some((epoch, _)) = claimed {
+                world::held(me, part.0, epoch);
             }
             Ok(claimed)
-        }))
+        })
     }
 
     fn renew_lease<'a>(
@@ -477,11 +488,21 @@ impl<S> PartStore for SqlParts<S> {
         epoch: u64,
         ttl_ms: u64,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(call(
-            self.node,
-            self.bound_ms,
-            self.model.renew_lease(part, node, epoch, ttl_ms),
-        ))
+        let me = self.node;
+        Box::pin(async move {
+            let renewed = call(
+                me,
+                self.bound_ms,
+                self.model.renew_lease(part, node, epoch, ttl_ms),
+            )
+            .await?;
+            if renewed {
+                world::held(me, part.0, epoch);
+            } else {
+                world::unheld(me, part.0);
+            }
+            Ok(renewed)
+        })
     }
 
     fn renew_leases<'a>(
@@ -490,11 +511,23 @@ impl<S> PartStore for SqlParts<S> {
         held: &'a [(Partition, u64)],
         ttl_ms: u64,
     ) -> StoreFuture<'a, Result<Vec<Partition>, StoreError>> {
-        Box::pin(call(
-            self.node,
-            self.bound_ms,
-            self.model.renew_leases(node, held, ttl_ms),
-        ))
+        let me = self.node;
+        Box::pin(async move {
+            let lost = call(
+                me,
+                self.bound_ms,
+                self.model.renew_leases(node, held, ttl_ms),
+            )
+            .await?;
+            for (part, epoch) in held {
+                if lost.contains(part) {
+                    world::unheld(me, part.0);
+                } else {
+                    world::held(me, part.0, *epoch);
+                }
+            }
+            Ok(lost)
+        })
     }
 
     fn release_lease<'a>(
@@ -504,14 +537,19 @@ impl<S> PartStore for SqlParts<S> {
         epoch: u64,
     ) -> StoreFuture<'a, Result<Option<u64>, StoreError>> {
         let me = self.node;
-        Box::pin(call(me, self.bound_ms, async move {
-            let released = self.model.release_lease(part, node, epoch).await?;
-            rt::note(format!(
-                "n{me} releases part {} epoch {epoch}: {released:?}",
-                part.0
-            ));
+        Box::pin(async move {
+            let released = call(me, self.bound_ms, async move {
+                let released = self.model.release_lease(part, node, epoch).await?;
+                rt::note(format!(
+                    "n{me} releases part {} epoch {epoch}: {released:?}",
+                    part.0
+                ));
+                Ok(released)
+            })
+            .await?;
+            world::unheld(me, part.0);
             Ok(released)
-        }))
+        })
     }
 
     fn cursor<'a>(

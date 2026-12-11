@@ -250,7 +250,7 @@ impl Config {
         self.skews_ms.len()
     }
 
-    fn count(&self) -> NonZeroU32 {
+    pub fn count(&self) -> NonZeroU32 {
         NonZeroU32::new(self.parts).expect("parts are positive")
     }
 
@@ -415,6 +415,7 @@ fn boot(node: Node) {
                 idle_ms: 30_000,
                 script_bytes: 64,
                 output_bytes: 64,
+                parts,
             },
             node,
         );
@@ -769,7 +770,7 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
     let config = Config::new(seed);
     rt::reset(seed, FIRST + config.servers);
     rt::world(|world| world.tracing = tracing);
-    world::reset(config.faults);
+    world::reset(config.faults, config.lease_ms);
     world::state(|state| {
         for index in 0..config.parts * SESSIONS_PER_PART {
             state.driven.insert(

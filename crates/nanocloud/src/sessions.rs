@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -163,6 +163,16 @@ impl Drivers {
             .count()
     }
 
+    pub fn parts(&self) -> BTreeSet<u32> {
+        self.0
+            .values()
+            .filter_map(|driver| match driver {
+                Driver::Running { part, .. } => Some(*part),
+                Driver::Resting { .. } => None,
+            })
+            .collect()
+    }
+
     fn settle(&mut self, holding: &[(u32, u64)], rest_ms: u64) {
         let now = Instant::now();
         self.0.retain(|id, driver| match driver {
@@ -198,9 +208,15 @@ impl Drivers {
         host: &Arc<dyn Host>,
         me: &str,
         holding: &[(u32, u64)],
+        leaving: &BTreeSet<u32>,
     ) -> Result<(), StoreError> {
         self.settle(holding, platform.rest_ms());
         let room = platform.drivers_max().saturating_sub(self.running());
+        let holding: Vec<(u32, u64)> = holding
+            .iter()
+            .filter(|(part, _)| !leaving.contains(part))
+            .copied()
+            .collect();
         if holding.is_empty() || room == 0 {
             return Ok(());
         }

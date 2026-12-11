@@ -29,6 +29,9 @@ mutations=(
     "driver-never-settles@$sessions@s/                    _ => false,/                    _ => true,/@0..500"
     "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@8700..8800"
     "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@0..100"
+    "run-not-cancelled@$replica@s/pin!\(lapsed\(shared, part, epoch\)\)/pin!(std::future::pending::<()>())/@0..2000"
+    "run-unfenced@$replica@s/        shared\.hands\.fence\(scope, epoch\)\.await\?;\n//@0..2000"
+    "busy-part-released@$replica@s/\.partition\(\|part\| !shared\.busy\(\*part\)\)/.partition(|_| true)/@0..2000"
     "shard-load-misrouted@$shards@s/self\.of\(part\)\.load\(part, scope\)/self.shards[0].load(part, scope)/@0..300"
 )
 caught=0

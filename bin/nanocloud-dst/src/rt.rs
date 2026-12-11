@@ -80,6 +80,7 @@ pub struct NodeState {
     pub exited: u64,
     terminator: Option<u64>,
     term: bool,
+    pub terminating: bool,
     term_waker: Option<Waker>,
 }
 
@@ -387,6 +388,7 @@ pub fn start(node: Node) -> u64 {
         state.up = true;
         state.terminator = None;
         state.term = false;
+        state.terminating = false;
         state.term_waker = None;
         state.incarnation
     })
@@ -458,6 +460,7 @@ pub fn sigterm(node: Node) {
             return None;
         }
         state.term = true;
+        state.terminating = true;
         state.term_waker.take()
     });
     if let Some(waker) = waker {

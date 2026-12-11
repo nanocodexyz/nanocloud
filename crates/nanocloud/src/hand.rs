@@ -11,7 +11,11 @@ use std::{
     },
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -30,6 +34,7 @@ const EXIT_TIMEOUT: i64 = 124;
 const IDLE_MS: u64 = 60_000;
 const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
+const STATUS_FENCED: u16 = 409;
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: c_int) -> c_int;
@@ -42,6 +47,11 @@ pub struct Settings {
     pub script_bytes: usize,
     pub output_bytes: usize,
     pub connections_max: usize,
+}
+
+struct Hand {
+    settings: Settings,
+    epoch: AtomicU64,
 }
 
 pub async fn serve(settings: Settings) -> Result<(), String> {
@@ -69,7 +79,10 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         settings.root.display(),
         pool.bytes()
     );
-    let settings = Arc::new(settings);
+    let hand = Arc::new(Hand {
+        settings,
+        epoch: AtomicU64::new(0),
+    });
     loop {
         let (stream, _) = listener
             .accept()
@@ -82,15 +95,15 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
         let Ok(conn) = Conn::new(stream, &pool) else {
             continue;
         };
-        spawn(connection(Arc::clone(&settings), conn));
+        spawn(connection(Arc::clone(&hand), conn));
     }
 }
 
-async fn connection(settings: Arc<Settings>, mut conn: Conn) {
+async fn connection(hand: Arc<Hand>, mut conn: Conn) {
     let idle = Duration::from_millis(IDLE_MS);
     while let Ok(Ok(Some(frame))) = timeout(idle, conn.frame()).await {
         let (request, out, _) = conn.split(&frame);
-        let status = route(&settings, &request, out).await;
+        let status = route(&hand, &request, out).await;
         if conn.respond(status, frame.close()).await.is_err() || frame.close() {
             return;
         }
@@ -104,26 +117,39 @@ fn refused(kind: &str, status: u16, out: &mut Out) -> u16 {
     status
 }
 
-async fn route(settings: &Settings, request: &Request<'_>, out: &mut Out) -> u16 {
+async fn route(hand: &Hand, request: &Request<'_>, out: &mut Out) -> u16 {
     let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
     match (request.method, path) {
         (Method::Get, "/healthz") => match out.text("{\"ok\":true}") {
             Ok(()) => 200,
             Err(_) => refused("response_bytes", 500, out),
         },
-        (Method::Post, "/run") => run(settings, request.body, query, out).await,
+        (Method::Post, "/run") => run(hand, request.body, query, out).await,
         _ => refused("no_route", 404, out),
     }
 }
 
-async fn run(settings: &Settings, script: &[u8], query: &str, out: &mut Out) -> u16 {
-    let Some(budget) = query
-        .strip_prefix("budget=")
-        .and_then(|budget| budget.parse::<usize>().ok())
-        .filter(|budget| *budget > 0)
-    else {
+async fn run(hand: &Hand, script: &[u8], query: &str, out: &mut Out) -> u16 {
+    let settings = &hand.settings;
+    let (mut budget, mut epoch) = (None, None);
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("budget", value)) => budget = value.parse::<usize>().ok(),
+            Some(("epoch", value)) => match value.parse::<u64>() {
+                Ok(value) => epoch = Some(value),
+                Err(_) => return refused("epoch", 400, out),
+            },
+            _ => {}
+        }
+    }
+    let Some(budget) = budget.filter(|budget| *budget > 0) else {
         return refused("budget", 400, out);
     };
+    if let Some(epoch) = epoch
+        && hand.epoch.fetch_max(epoch, Ordering::AcqRel) > epoch
+    {
+        return refused("hand_fenced", STATUS_FENCED, out);
+    }
     let budget = budget.min(settings.output_bytes);
     if script.len() > settings.script_bytes {
         return refused("script_bytes", 400, out);

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU32,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -13,13 +14,17 @@ use nanocode_executor::{TcpListener, sleep, spawn, timeout};
 use nanocode_partitions::{Member, Partition, Row, live, plan};
 use nanocode_scope::{Leases, PartedLeases};
 use nanocode_store_sql::PgSql;
-use nanocode_sync::{Atom, Map, future::join_all, mpsc, oneshot};
+use nanocode_sync::{
+    Atom, Map, Notify,
+    future::{Either, join_all, select},
+    mpsc, oneshot,
+};
 use nanocode_turnlog::parted::{Append, PartStore, PartedLog, SqlParts, Verdict};
 
 use crate::{
     body::{self, BodyError, Fold, FoldError, Limits},
     clock::Instant,
-    hands::{CALL_SLACK_MS, HandError, Hands},
+    hands::{CALL_SLACK_MS, Claim, HandError, Hands, Ran},
     http::{self, Conn, Method, Out, Overflow, Pool, Request, Shelf, Sink, Store},
     sessions,
     shards::Shards,
@@ -246,6 +251,8 @@ counters!(
     runs_replayed,
     hand_errors,
     hands_retired,
+    runs_cancelled,
+    releases_held,
 );
 
 impl Counters {
@@ -372,11 +379,26 @@ pub struct Shared {
     hands: Hands,
     platform: Option<Arc<dyn sessions::Platform>>,
     guard: Option<Arc<dyn sessions::Guard>>,
+    seats: Notify,
+    runs: Box<[AtomicUsize]>,
+    turning: Atom<BTreeSet<u32>>,
+    leaving: Atom<BTreeSet<u32>>,
 }
 
 impl Shared {
     fn owner(&self, part: Partition) -> Option<Owner> {
         self.owners[part.0 as usize].read(Clone::clone)
+    }
+
+    fn unseat(&self, part: Partition) -> Option<Owner> {
+        let owner = self.owners[part.0 as usize].update(Option::take);
+        self.seats.notify_waiters();
+        owner
+    }
+
+    fn busy(&self, part: Partition) -> bool {
+        self.runs[part.0 as usize].load(Ordering::Acquire) > 0
+            || self.turning.read(|turning| turning.contains(&part.0))
     }
 
     fn held(&self) -> usize {
@@ -443,6 +465,10 @@ pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(
         hands,
         platform: stores.platform,
         guard: stores.guard,
+        seats: Notify::new(),
+        runs: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
+        turning: Atom::default(),
+        leaving: Atom::default(),
     });
     if let Some(platform) = shared.platform.clone() {
         spawn(reconcile(Arc::clone(&shared), platform));
@@ -865,13 +891,12 @@ async fn run(
     if budget == 0 {
         return Err(Refusal::Body(BodyError::ValueBytes));
     }
-    Counters::bump(&shared.counters.runs);
-    let ran = shared
-        .hands
-        .run(&mut claim, &script, budget)
-        .await
-        .inspect_err(|_| Counters::bump(&shared.counters.hand_errors))
-        .map_err(Refusal::Hand)?;
+    let ran = match hand_run(shared, scope, owner.epoch, &mut claim, &script, budget).await {
+        Ok(ran) => ran,
+        Err(Interrupted::Hand(HandError::Fenced)) => return Err(Refusal::Lost),
+        Err(Interrupted::Hand(error)) => return Err(Refusal::Hand(error)),
+        Err(Interrupted::Lapsed) => return Err(Refusal::Uncertain),
+    };
     let mut value = String::with_capacity(id.len() + exit_digits(ran.exit) + ran.output.len() + 2);
     value.push_str(id);
     value.push(' ');
@@ -898,6 +923,63 @@ async fn run(
         output: &ran.output,
     };
     written(body::run_answer(&record, seq, false, out))
+}
+
+enum Interrupted {
+    Hand(HandError),
+    Lapsed,
+}
+
+struct Running<'a>(&'a AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn lapsed(shared: &Shared, part: Partition, epoch: u64) {
+    let lease = Duration::from_millis(shared.settings.lease_ms);
+    loop {
+        let mut seated = pin!(shared.seats.notified());
+        seated.as_mut().enable();
+        let Some(owner) = shared.owner(part).filter(|owner| owner.epoch == epoch) else {
+            return;
+        };
+        let left = lease.saturating_sub(owner.renewed.read(Instant::elapsed));
+        if left.is_zero() {
+            return;
+        }
+        let _ = select(seated, pin!(sleep(left))).await;
+    }
+}
+
+async fn hand_run(
+    shared: &Shared,
+    scope: &str,
+    epoch: u64,
+    claim: &mut Claim<'_>,
+    script: &str,
+    budget: usize,
+) -> Result<Ran, Interrupted> {
+    let part = shared.log.partition(scope);
+    let runs = &shared.runs[part.0 as usize];
+    runs.fetch_add(1, Ordering::AcqRel);
+    let _running = Running(runs);
+    let work = async {
+        shared.hands.fence(scope, epoch).await?;
+        Counters::bump(&shared.counters.runs);
+        shared.hands.run(claim, script, budget).await
+    };
+    match select(pin!(work), pin!(lapsed(shared, part, epoch))).await {
+        Either::Left((ran, _)) => ran
+            .inspect_err(|_| Counters::bump(&shared.counters.hand_errors))
+            .map_err(Interrupted::Hand),
+        Either::Right(_) => {
+            Counters::bump(&shared.counters.runs_cancelled);
+            Err(Interrupted::Lapsed)
+        }
+    }
 }
 
 async fn reap(shared: Arc<Shared>) {
@@ -1102,6 +1184,9 @@ const REAP: &str = "WITH gone AS (DELETE FROM nanocloud_member m WHERE m.node <>
 const EXPIRE: &str = "UPDATE nanocode_log_fence SET expires_ms = 0 WHERE holder = $1::text RETURNING CAST(part AS TEXT)";
 const MEMBERS: &str = "SELECT node, CAST(seen_ms AS TEXT), CAST(CAST(extract(epoch FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_member";
 const LEAVE: &str = "DELETE FROM nanocloud_member WHERE node = $1::text";
+pub const HAND_FENCE_CREATE: &str = "CREATE TABLE IF NOT EXISTS nanocloud_hand_fence (workspace TEXT PRIMARY KEY, epoch BIGINT NOT NULL)";
+pub const HAND_FENCE: &str = "WITH f AS (INSERT INTO nanocloud_hand_fence (workspace, epoch) VALUES ($1::text, CAST($2::text AS BIGINT)) ON CONFLICT (workspace) DO UPDATE SET epoch = EXCLUDED.epoch WHERE nanocloud_hand_fence.epoch <= EXCLUDED.epoch RETURNING CAST(epoch AS TEXT)) SELECT CAST(COALESCE((SELECT epoch FROM f), 'stale partition epoch') AS BIGINT)";
+pub const HAND_FENCE_STALE: &str = "stale partition epoch";
 
 fn start(shared: &Arc<Shared>, part: Partition, epoch: u64, since: Instant) -> Owner {
     let (work, inbox) = mpsc::channel(shared.settings.queue);
@@ -1515,6 +1600,7 @@ impl Owning {
                 *owner = None;
             }
         });
+        self.shared.seats.notify_waiters();
         wake(&self.shared);
     }
 }
@@ -1670,13 +1756,13 @@ async fn balance(shared: &Arc<Shared>) -> Result<(), StoreError> {
         for (part, _) in shared.holding() {
             Counters::bump(&shared.counters.lost);
             shared.log.forget(Partition(part));
-            shared.owners[part as usize].set(None);
+            shared.unseat(Partition(part));
         }
     }
     for (part, epoch) in shared.holding() {
         if shared.log.held(Partition(part)) != Some(epoch) {
             Counters::bump(&shared.counters.lost);
-            shared.owners[part as usize].set(None);
+            shared.unseat(Partition(part));
         }
     }
     let stray: Vec<Partition> = (0..shared.settings.parts.get())
@@ -1702,13 +1788,17 @@ async fn balance(shared: &Arc<Shared>) -> Result<(), StoreError> {
         now,
         shared.settings.grace_ms,
     );
-    join_all(
-        planned
-            .release
-            .iter()
-            .map(|token| release(shared, token.partition)),
-    )
-    .await;
+    let (moving, kept): (Vec<Partition>, Vec<Partition>) = planned
+        .release
+        .iter()
+        .map(|token| token.partition)
+        .partition(|part| !shared.busy(*part));
+    shared
+        .counters
+        .releases_held
+        .fetch_add(kept.len() as u64, Ordering::Relaxed);
+    shared.leaving.set(kept.iter().map(|part| part.0).collect());
+    join_all(moving.iter().map(|part| release(shared, *part))).await;
     join_all(planned.claim.iter().map(|part| claim(shared, *part, now))).await;
     Ok(())
 }
@@ -1728,6 +1818,7 @@ async fn claim(shared: &Arc<Shared>, part: Partition, now: u64) {
             let owner = start(shared, part, epoch, since);
             let previous =
                 shared.owners[part.0 as usize].update(|slot| slot.replace(owner.clone()));
+            shared.seats.notify_waiters();
             assert!(
                 previous.is_none_or(|previous| previous.epoch < epoch),
                 "a claim's epoch passes the one it replaces"
@@ -1755,7 +1846,7 @@ async fn renew(shared: Arc<Shared>) {
                 Ok(Ok(lost)) => {
                     for part in &lost {
                         Counters::bump(&shared.counters.renew_failures);
-                        shared.owners[part.0 as usize].set(None);
+                        shared.unseat(*part);
                     }
                     for (part, epoch) in asked {
                         if !lost.contains(&part)
@@ -1783,7 +1874,7 @@ async fn renew(shared: Arc<Shared>) {
 }
 
 async fn release(shared: &Shared, part: Partition) {
-    let owner = shared.owners[part.0 as usize].update(Option::take);
+    let owner = shared.unseat(part);
     shared.holders[part.0 as usize].set(None);
     let bound = Duration::from_millis(shared.settings.lease_ms);
     if let Some(owner) = owner {
@@ -1871,7 +1962,12 @@ async fn reconcile(shared: Arc<Shared>, platform: Arc<dyn sessions::Platform>) {
                 })
                 .collect()
         };
-        if let Err(error) = drivers.tick(&platform, &host, &shared.me, &holding).await {
+        let leaving = shared.leaving.read(Clone::clone);
+        let ticked = drivers
+            .tick(&platform, &host, &shared.me, &holding, &leaving)
+            .await;
+        shared.turning.set(drivers.parts());
+        if let Err(error) = ticked {
             eprintln!("nanocloud: sessions reconcile: {error}");
         }
         if let Err(error) = platform.automate(&holding).await {
@@ -1930,13 +2026,16 @@ impl sessions::Host for Shared {
                     .map(|owner| owner.epoch);
                 self.hands.retire(retired, epoch).await;
             }
-            Counters::bump(&self.counters.runs);
-            let ran = self
-                .hands
-                .run(&mut claim, script, budget)
-                .await
-                .inspect_err(|_| Counters::bump(&self.counters.hand_errors))
-                .map_err(|error| format!("sandbox: {}", error.kind()))?;
+            let ran = match hand_run(self, scope, lease, &mut claim, script, budget).await {
+                Ok(ran) => ran,
+                Err(Interrupted::Hand(error)) => return Err(format!("sandbox: {}", error.kind())),
+                Err(Interrupted::Lapsed) => {
+                    return Err(format!(
+                        "partition {} lease {lease} lapsed during the run, which was cancelled; its outcome is unknown",
+                        part.0
+                    ));
+                }
+            };
             drop(claim);
             let output = body::unescape(&ran.output)
                 .map_err(|_| "sandbox output is not escaped text".to_owned())?;

@@ -13,6 +13,10 @@ use std::{
 
 use nanocode_bytes::Bytes;
 use nanocode_digest::Sha256;
+use nanocode_durability_core::{
+    Migrated, Settle, Sql, SqlAccess, SqlDialect, SqlQuery, SqlRow, SqlSink, SqlStatement,
+    StoreError, StoreFuture,
+};
 use nanocode_executor::{sleep, spawn, timeout};
 use nanocode_kube::{
     Client, Error as KubeError, Event, HttpTransport, Resource, object_name,
@@ -23,14 +27,19 @@ use nanocode_shell::{
     Identity, Kind, Links, Machine, NoCommands, Remove, Reply, SHA256_BYTES, Stat, WholeFile,
     Write, Wrote,
 };
-use nanocode_sync::{Atom, Inbox, Map, Slot, oneshot};
+use nanocode_sync::{
+    Atom, Inbox, Map, Slot,
+    future::{AbortHandle, abortable},
+    oneshot,
+};
 use nanocode_workspace::{Config, Ended, Platform, Workspace};
-use nanocode_workspace_fs::{Caps, Store, WorkspaceFs};
+use nanocode_workspace_fs::{Caps, SqlStore, Store, WorkspaceFs};
 use serde_json::{Value, json};
 
 use crate::{
     body,
     http::{Conn, HEAD_BYTES_MAX, Method, Pool, RESPONSE_HEAD_BYTES_MAX},
+    replica::{HAND_FENCE, HAND_FENCE_STALE},
 };
 
 pub const WORK: &str = "/work";
@@ -55,6 +64,8 @@ const NICE_FAILED: c_int = -1;
 pub const NICE_MAX: i32 = 19;
 const HAND_NAME_PREFIX: &str = "nch-";
 const HAND_NAME_HASH_BYTES: usize = 16;
+const WORKSPACE_COMMIT: &str = "workspace_commit";
+const STATUS_FENCED: u16 = 409;
 const KUBE_LIMITS: nanocode_kube::Limits = nanocode_kube::Limits {
     response_bytes_max: 4 << 20,
     line_bytes_max: 1 << 20,
@@ -121,6 +132,7 @@ pub enum HandError {
     Start,
     Call,
     Collision,
+    Fenced,
 }
 
 impl Settings {
@@ -141,6 +153,7 @@ impl HandError {
             Self::Start => "hand_start",
             Self::Call => "hand_call",
             Self::Collision => "hand_collision",
+            Self::Fenced => "hand_fenced",
         }
     }
 }
@@ -160,13 +173,31 @@ struct Open {
 }
 
 enum Backend {
-    Sandboxless(Box<[Runner]>),
+    Sandboxless(Box<[Runner]>, Arc<dyn Sql>),
     Kata(Box<Pods>),
 }
 
 struct Select {
     scope: Arc<str>,
     fresh: bool,
+    epoch: u64,
+}
+
+type Selected = Arc<Atom<Option<(Arc<str>, u64)>>>;
+
+struct Fenced {
+    sql: Arc<dyn Sql>,
+    selected: Selected,
+}
+
+struct Cancel(Option<AbortHandle>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        if let Some(abort) = self.0.take() {
+            abort.abort();
+        }
+    }
 }
 
 struct Runner {
@@ -179,6 +210,7 @@ struct Runner {
 struct Router {
     store: Arc<dyn Store>,
     caps: Caps,
+    selected: Selected,
     select: Arc<Slot<Select>>,
     evicts: Arc<Inbox<Arc<str>>>,
     current: RefCell<Option<WorkspaceFs>>,
@@ -332,8 +364,10 @@ impl Router {
         Ok(())
     }
 
-    async fn select(&self, scope: Arc<str>, fresh: bool) -> io::Result<()> {
+    async fn select(&self, scope: Arc<str>, fresh: bool, epoch: u64) -> io::Result<()> {
         self.current.replace(None);
+        self.selected
+            .set(Some((Arc::from(workspace_key(&scope)), epoch)));
         let cached = self.cached.borrow_mut().remove(&scope);
         let files = match cached {
             Some(files) if fresh => files,
@@ -379,9 +413,15 @@ impl FileSystem for Files {
             return Reply::Now(self.0.evict());
         }
         match self.0.select.take() {
-            Some(Select { scope, fresh }) if scope.as_bytes() == data => {
+            Some(Select {
+                scope,
+                fresh,
+                epoch,
+            }) if scope.as_bytes() == data => {
                 let router = Rc::clone(&self.0);
-                Reply::Later(Box::pin(async move { router.select(scope, fresh).await }))
+                Reply::Later(Box::pin(
+                    async move { router.select(scope, fresh, epoch).await },
+                ))
             }
             _ => Reply::Now(Err(io::ErrorKind::NotFound.into())),
         }
@@ -449,12 +489,146 @@ impl FileSystem for Files {
     }
 }
 
+impl Fenced {
+    fn guarded<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        Box::pin(async move {
+            let workspace = statements
+                .first()
+                .and_then(|statement| statement.params.first())
+                .copied()
+                .ok_or_else(|| {
+                    StoreError::Backend("a workspace commit names no workspace".to_owned())
+                })?;
+            let Some((_, epoch)) = self
+                .selected
+                .read(Clone::clone)
+                .filter(|(selected, _)| **selected == *workspace)
+            else {
+                return Err(StoreError::Fenced);
+            };
+            let epoch = epoch.to_string();
+            let mut fenced = Vec::with_capacity(statements.len() + 1);
+            fenced.push(SqlStatement {
+                sql: HAND_FENCE,
+                params: vec![workspace, &epoch],
+            });
+            fenced.extend(statements.iter().cloned());
+            let mut answers = self.sql.transaction(operation, &fenced).await?;
+            if answers.is_empty() {
+                return Err(StoreError::Backend(
+                    "a fenced workspace commit answered no fence".to_owned(),
+                ));
+            }
+            answers.remove(0);
+            Ok(answers)
+        })
+    }
+}
+
+impl Sql for Fenced {
+    fn transaction<'a>(
+        &'a self,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        if operation == WORKSPACE_COMMIT {
+            return self.guarded(operation, statements);
+        }
+        self.sql.transaction(operation, statements)
+    }
+
+    fn call_bound(&self) -> Option<Duration> {
+        self.sql.call_bound()
+    }
+
+    fn read_capacity(&self) -> u32 {
+        self.sql.read_capacity()
+    }
+
+    fn row_bytes_max(&self) -> Option<u64> {
+        self.sql.row_bytes_max()
+    }
+
+    fn run<'a>(
+        &'a self,
+        access: SqlAccess,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        if operation == WORKSPACE_COMMIT {
+            return self.guarded(operation, statements);
+        }
+        self.sql.run(access, operation, statements)
+    }
+
+    fn write<'a>(
+        &'a self,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlStatement<'a>],
+    ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
+        if operation == WORKSPACE_COMMIT {
+            return self.guarded(operation, statements);
+        }
+        self.sql.write(settle, operation, statements)
+    }
+
+    fn dialect(&self) -> SqlDialect {
+        self.sql.dialect()
+    }
+
+    fn writers(&self) -> usize {
+        self.sql.writers()
+    }
+
+    fn readers(&self) -> usize {
+        self.sql.readers()
+    }
+
+    fn binary_rows(&self) -> bool {
+        self.sql.binary_rows()
+    }
+
+    fn stream<'a>(
+        &'a self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &'a [SqlQuery<'a>],
+        sink: &'a mut dyn SqlSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        if operation == WORKSPACE_COMMIT {
+            return Box::pin(async {
+                Err(StoreError::Backend(
+                    "a workspace commit streams no rows".to_owned(),
+                ))
+            });
+        }
+        self.sql.stream(access, settle, operation, statements, sink)
+    }
+}
+
 impl Runner {
-    fn start(store: &Arc<dyn Store>, sandboxless: &Sandboxless) -> io::Result<Self> {
+    fn start(
+        sql: &Arc<dyn Sql>,
+        migrated: &Migrated,
+        sandboxless: &Sandboxless,
+    ) -> io::Result<Self> {
         let (caps, limits, nice) = (sandboxless.caps, sandboxless.limits, sandboxless.nice);
         let select = Arc::new(Slot::new(None));
         let evicts = Arc::new(Inbox::default());
-        let store = Arc::clone(store);
+        let fenced: Selected = Arc::new(Atom::new(None));
+        let store: Arc<dyn Store> = Arc::new(SqlStore::open(
+            Arc::new(Fenced {
+                sql: Arc::clone(sql),
+                selected: Arc::clone(&fenced),
+            }),
+            migrated,
+        ));
         let (selected, evicted) = (Arc::clone(&select), Arc::clone(&evicts));
         let workspace = Workspace::start(Config {
             files: Arc::new(move || -> Rc<dyn FileSystem> {
@@ -469,6 +643,7 @@ impl Runner {
                 Rc::new(Files(Rc::new(Router {
                     store: Arc::clone(&store),
                     caps,
+                    selected: Arc::clone(&fenced),
                     select: Arc::clone(&selected),
                     evicts: Arc::clone(&evicted),
                     current: RefCell::new(None),
@@ -509,9 +684,13 @@ impl Runner {
         })
     }
 
-    fn arm(&self, scope: Arc<str>, fresh: bool) -> Vec<u8> {
+    fn arm(&self, scope: Arc<str>, fresh: bool, epoch: u64) -> Vec<u8> {
         let data = scope.as_bytes().to_vec();
-        let stale = self.select.put(Select { scope, fresh });
+        let stale = self.select.put(Select {
+            scope,
+            fresh,
+            epoch,
+        });
         assert!(stale.is_none(), "a runner holds one select at a time");
         data
     }
@@ -526,7 +705,10 @@ impl Runner {
 }
 
 impl Hands {
-    pub fn new(settings: Settings, store: Option<Arc<dyn Store>>) -> Result<Self, String> {
+    pub fn new(
+        settings: Settings,
+        store: Option<(Arc<dyn Sql>, Migrated)>,
+    ) -> Result<Self, String> {
         assert!(settings.hands_max > 0, "hands_max is positive");
         assert!(settings.run_ms > 0, "run_ms is positive");
         assert!(
@@ -534,17 +716,17 @@ impl Hands {
             "a run answer has room for output"
         );
         let backend = match (&settings.mode, store) {
-            (Mode::Sandboxless(sandboxless), Some(store)) => {
+            (Mode::Sandboxless(sandboxless), Some((sql, migrated))) => {
                 assert!(sandboxless.running > 0, "hands_running is positive");
                 assert!(
                     sandboxless.nice >= 0 && sandboxless.nice <= NICE_MAX,
                     "hand_nice is a nice value"
                 );
                 let runners = (0..sandboxless.running)
-                    .map(|_| Runner::start(&store, sandboxless))
+                    .map(|_| Runner::start(&sql, &migrated, sandboxless))
                     .collect::<io::Result<Box<[Runner]>>>()
                     .map_err(|error| format!("hand runners: {error}"))?;
-                Backend::Sandboxless(runners)
+                Backend::Sandboxless(runners, sql)
             }
             (Mode::Sandboxless(_), None) => {
                 return Err("sandboxless hands need a store".to_owned());
@@ -584,7 +766,7 @@ impl Hands {
 
     pub fn running(&self) -> usize {
         match &self.backend {
-            Backend::Sandboxless(runners) => runners
+            Backend::Sandboxless(runners, _) => runners
                 .iter()
                 .filter(|runner| runner.busy.load(Ordering::Acquire))
                 .count(),
@@ -594,7 +776,7 @@ impl Hands {
 
     pub const fn running_max(&self) -> usize {
         match &self.backend {
-            Backend::Sandboxless(runners) => runners.len(),
+            Backend::Sandboxless(runners, _) => runners.len(),
             Backend::Kata(..) => self.settings.hands_max,
         }
     }
@@ -695,13 +877,37 @@ impl Hands {
 
     pub async fn retire(&self, retired: Retired, owner_epoch: Option<u64>) {
         match (&self.backend, retired.opened) {
-            (Backend::Sandboxless(runners), Some(Opened::Files(index))) => {
+            (Backend::Sandboxless(runners, _), Some(Opened::Files(index))) => {
                 runners[index].evict(retired.scope);
             }
             (Backend::Kata(pods), Some(Opened::Pod(_))) if owner_epoch == Some(retired.epoch) => {
                 self.scale_down(pods, &retired.scope).await;
             }
             _ => {}
+        }
+    }
+
+    pub async fn fence(&self, scope: &str, epoch: u64) -> Result<(), HandError> {
+        let Backend::Sandboxless(_, sql) = &self.backend else {
+            return Ok(());
+        };
+        let (workspace, epoch) = (workspace_key(scope), epoch.to_string());
+        let fenced = sql
+            .transaction(
+                "nanocloud_hand_fence",
+                &[SqlStatement {
+                    sql: HAND_FENCE,
+                    params: vec![&workspace, &epoch],
+                }],
+            )
+            .await;
+        match fenced {
+            Ok(_) => Ok(()),
+            Err(error) if error.to_string().contains(HAND_FENCE_STALE) => Err(HandError::Fenced),
+            Err(error) => {
+                eprintln!("nanocloud: workspace {scope} fence: {error}");
+                Err(HandError::Store)
+            }
         }
     }
 
@@ -776,7 +982,9 @@ impl Hands {
             "a script fits script_bytes"
         );
         let ran = match &self.backend {
-            Backend::Sandboxless(runners) => self.sandboxless(runners, claim, script, budget).await,
+            Backend::Sandboxless(runners, _) => {
+                self.sandboxless(runners, claim, script, budget).await
+            }
             Backend::Kata(pods) => self.kata(pods, claim, script, budget).await,
         };
         if ran.as_ref().is_err_and(|error| *error != HandError::Busy) {
@@ -833,10 +1041,10 @@ impl Hands {
             stdin: None,
             timeout: Some(Duration::from_millis(self.settings.run_ms)),
         };
-        let selected = runner.arm(Arc::clone(&claim.scope), fresh);
+        let selected = runner.arm(Arc::clone(&claim.scope), fresh, claim.epoch);
         let (told, answer) = oneshot::channel();
         let workspace = runner.workspace.clone();
-        spawn(async move {
+        let (task, abort) = abortable(async move {
             let finished = match workspace.write(CONTROL, &selected).await {
                 Ok(()) => workspace.run(command).await,
                 Err(error) => Err(format!("select: {error}")),
@@ -844,6 +1052,8 @@ impl Hands {
             drop(running);
             let _ = told.send(finished);
         });
+        spawn(task);
+        let mut cancel = Cancel(Some(abort));
         let bound = Duration::from_millis(self.settings.run_ms + CALL_SLACK_MS);
         let finished = match timeout(bound, answer).await {
             Ok(Ok(Ok(finished))) => finished,
@@ -856,6 +1066,7 @@ impl Hands {
                 return Err(HandError::Store);
             }
             Err(_) => {
+                cancel.0 = None;
                 eprintln!(
                     "nanocloud: workspace {} run outlived {bound:?}, its slot held until its worker stops",
                     claim.scope
@@ -897,13 +1108,19 @@ impl Hands {
                     conn
                 }
             };
-            return self.call(&mut conn, script, budget).await;
+            return self.call(&mut conn, script, budget, claim.epoch).await;
         }
         Err(HandError::Call)
     }
 
-    async fn call(&self, conn: &mut Conn, script: &str, budget: usize) -> Result<Ran, HandError> {
-        let path = format!("/run?budget={budget}");
+    async fn call(
+        &self,
+        conn: &mut Conn,
+        script: &str,
+        budget: usize,
+        epoch: u64,
+    ) -> Result<Ran, HandError> {
+        let path = format!("/run?budget={budget}&epoch={epoch}");
         let bound = Duration::from_millis(self.settings.run_ms + CALL_SLACK_MS);
         let response = timeout(
             bound,
@@ -912,6 +1129,9 @@ impl Hands {
         .await
         .map_err(|_| HandError::Call)?
         .map_err(|_| HandError::Call)?;
+        if response.status == STATUS_FENCED {
+            return Err(HandError::Fenced);
+        }
         if response.status != 200 {
             return Err(HandError::Call);
         }
