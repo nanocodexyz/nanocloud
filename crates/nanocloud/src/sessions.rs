@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +35,7 @@ pub struct Claimed {
     pub part: u32,
     pub lease: u64,
     pub epoch: u64,
+    pub turning: Arc<AtomicBool>,
 }
 
 pub trait Host: Send + Sync + 'static {
@@ -139,6 +140,7 @@ enum Driver {
         lease: u64,
         abort: AbortHandle,
         state: Arc<AtomicU8>,
+        turning: Arc<AtomicBool>,
     },
     Resting {
         until: Instant,
@@ -167,8 +169,10 @@ impl Drivers {
         self.0
             .values()
             .filter_map(|driver| match driver {
-                Driver::Running { part, .. } => Some(*part),
-                Driver::Resting { .. } => None,
+                Driver::Running { part, turning, .. } if turning.load(Ordering::Acquire) => {
+                    Some(*part)
+                }
+                Driver::Running { .. } | Driver::Resting { .. } => None,
             })
             .collect()
     }
@@ -181,6 +185,7 @@ impl Drivers {
                 lease,
                 abort,
                 state,
+                ..
             } => {
                 let held = holding.contains(&(*part, *lease));
                 match state.load(Ordering::Acquire) {
@@ -279,6 +284,7 @@ impl Drivers {
                 part,
                 lease: *lease,
                 epoch,
+                turning: Arc::new(AtomicBool::new(false)),
             };
             eprintln!(
                 "nanocloud: session {} claimed at epoch {epoch} under part {part} epoch {lease}",
@@ -308,6 +314,7 @@ impl Drivers {
                     lease: *lease,
                     abort,
                     state,
+                    turning: claimed.turning,
                 },
             );
             started += 1;

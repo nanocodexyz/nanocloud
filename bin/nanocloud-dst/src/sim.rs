@@ -78,6 +78,7 @@ impl Platform for Mock {
         claimed: Claimed,
     ) -> Boxed<'static, Result<(), String>> {
         Box::pin(async move {
+            claimed.turning.store(true, Ordering::Release);
             let ticks = rt::range(DRIVE_TICKS.0, DRIVE_TICKS.1);
             let head =
                 world::state(|state| state.driven.get(&claimed.id).map(|driven| driven.gate))

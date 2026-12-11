@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    str::FromStr,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use nanocode_agent::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, ModelSelection, NanocodeError, PromptRequest,
@@ -886,6 +892,7 @@ impl Engine {
             .await
             .map_err(|error| error.to_string())?;
             let Some(row) = rows.first() else {
+                claimed.turning.store(false, Ordering::Release);
                 if idle.elapsed() >= Duration::from_millis(self.settings.idle_ms) {
                     agent
                         .flush()
@@ -897,6 +904,7 @@ impl Engine {
                 sessions::wait(self.settings.tick_ms).await;
                 continue;
             };
+            claimed.turning.store(true, Ordering::Release);
             let turn = number(row, 0).map_err(|error| error.to_string())?;
             let prompt = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
             let started = cell(row, 2).map_err(|error| error.to_string())? == "started";
