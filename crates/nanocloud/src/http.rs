@@ -165,7 +165,7 @@ impl Store {
         let capacity = self.shelf.capacity;
         let made = self
             .made
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |made| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |made| {
                 (made < capacity).then_some(made + 1)
             });
         match made {
@@ -224,7 +224,7 @@ impl Pool {
 
     fn enter(&self) -> bool {
         self.live
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < self.max).then_some(live + 1)
             })
             .is_ok()

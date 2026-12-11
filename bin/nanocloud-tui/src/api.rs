@@ -73,6 +73,17 @@ pub struct Automation {
     pub cron: String,
     pub next_ms: Option<i64>,
     pub session: String,
+    pub paused: bool,
+    pub last_run: Option<Run>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub fired_at_ms: i64,
+    pub turn: u64,
+    pub origin: String,
+    pub outcome: String,
+    pub error: String,
 }
 
 pub fn text(value: &Value, keys: &[&str]) -> String {
@@ -141,6 +152,18 @@ fn automation(value: &Value) -> Automation {
         cron: text(value, &["cron"]),
         next_ms: number(value, &["next_ms"]),
         session: text(value, &["session"]),
+        paused: value.get("paused").and_then(Value::as_bool) == Some(true),
+        last_run: value.get("last_run").filter(|run| run.is_object()).map(run),
+    }
+}
+
+fn run(value: &Value) -> Run {
+    Run {
+        fired_at_ms: number(value, &["fired_at_ms"]).unwrap_or_default(),
+        turn: count(value, "turn"),
+        origin: text(value, &["origin"]),
+        outcome: text(value, &["outcome"]),
+        error: text(value, &["error"]),
     }
 }
 
@@ -321,5 +344,18 @@ impl Api {
         let path = format!("/automations/{}/run", escape(id));
         let value = self.call(Method::POST, &path, None, Duration::ZERO).await?;
         Ok((text(&value, &["session"]), count(&value, "turn")))
+    }
+
+    pub async fn pause(&self, id: &str, paused: bool) -> Answer<bool> {
+        let verb = if paused { "pause" } else { "resume" };
+        let path = format!("/automations/{}/{verb}", escape(id));
+        let value = self.call(Method::POST, &path, None, Duration::ZERO).await?;
+        Ok(value.get("paused").and_then(Value::as_bool) == Some(true))
+    }
+
+    pub async fn runs(&self, id: &str) -> Answer<Vec<Run>> {
+        let path = format!("/automations/{}/runs", escape(id));
+        let value = self.get(&path).await?;
+        Ok(list(&value, "runs").iter().map(run).collect())
     }
 }

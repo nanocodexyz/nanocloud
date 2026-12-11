@@ -274,6 +274,12 @@ impl Log {
                 Some((NoticeLevel::Warning, "stopped".to_owned())),
                 "idle",
             ),
+            "session.failed" => {
+                let error = text(data, &["error"]);
+                self.notice(NoticeLevel::Error, format!("session failed: {error}"));
+                self.state = Some("failed".to_owned());
+                self.turn_started = None;
+            }
             "session.idle" => {
                 if self.state.as_deref().is_some_and(running) {
                     self.state = Some("idle".to_owned());

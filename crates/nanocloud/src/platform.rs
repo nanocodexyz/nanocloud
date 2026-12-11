@@ -1,23 +1,34 @@
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
-use nanocode::gates::GateStateStore;
-use nanocode::{
-    HarnessFamily, ModelSelection, Nanocode, PromptRequest, Thinking, Turn,
-    agent::events::AgentEventKind,
-    claude::subscription::{
+use nanocode_agent::{
+    HarnessFamily, ModelSelection, NanocodeError, PromptRequest, Thinking, Turn,
+    events::AgentEventKind,
+};
+use nanocode_agent_host::GateLogs;
+use nanocode_backend_claude::{
+    ClaudeAuthFuture, ClaudeClient, ClaudeHarness,
+    durability::ClaudeExtract,
+    subscription::{
         ClaudeSubscription, ClaudeSubscriptionCommit, ClaudeSubscriptionConfig,
         ClaudeSubscriptionHost, ClaudeSubscriptionHostError, ClaudeSubscriptionHttpRequest,
         ClaudeSubscriptionHttpResponse, ClaudeSubscriptionStoreValue,
     },
-    codex::auth::{
-        ChatGptCredentialSeed, ChatGptSubscription, ChatGptSubscriptionHost, SubscriptionCommit,
-        SubscriptionFuture, SubscriptionHostError, SubscriptionHttpRequest,
-        SubscriptionHttpResponse, SubscriptionStoreValue,
+};
+use nanocode_backend_codex::{
+    CodexHarness,
+    client::{
+        OpenAi,
+        auth::{
+            ChatGptCredentialSeed, ChatGptSubscription, ChatGptSubscriptionHost,
+            SubscriptionCommit, SubscriptionFuture, SubscriptionHostError, SubscriptionHttpRequest,
+            SubscriptionHttpResponse, SubscriptionStoreValue,
+        },
     },
 };
 use nanocode_durability_core::{
     KnownSummary, Sql, SqlStatement, StateStore, StateSummary, StoreError,
 };
+use nanocode_gates::GateStateStore;
 use nanocode_store_sql::PgSql;
 use nanocode_sync::Atom;
 use nanocode_tool_host::{FunctionHandler, FunctionTool, ToolContext, Tools, embedded::HostFuture};
@@ -43,7 +54,10 @@ const ENVELOPE_VERSION: u64 = 1;
 const EVENT_SYNTAX_BYTES: usize = 96;
 const PAGE_SYNTAX_BYTES: usize = 48;
 
-pub const TABLES: [&str; 9] = [
+type Defaults = nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness, ()>;
+type Nanocode = nanocode_agent::Runtime<Defaults>;
+
+pub const TABLES: [&str; 13] = [
     "CREATE TABLE IF NOT EXISTS nanocloud_session (id TEXT PRIMARY KEY, scope TEXT NOT NULL, part INTEGER NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, created_ms BIGINT NOT NULL, epoch BIGINT NOT NULL DEFAULT 0, node TEXT, turns BIGINT NOT NULL DEFAULT 0, events BIGINT NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS nanocloud_session_scope ON nanocloud_session (scope, created_ms)",
     "CREATE TABLE IF NOT EXISTS nanocloud_session_input (session TEXT NOT NULL, turn BIGINT NOT NULL, prompt TEXT NOT NULL, created_ms BIGINT NOT NULL, state TEXT NOT NULL, cancel BOOLEAN NOT NULL DEFAULT FALSE, origin TEXT NOT NULL, PRIMARY KEY (session, turn))",
@@ -53,13 +67,17 @@ pub const TABLES: [&str; 9] = [
     "CREATE INDEX IF NOT EXISTS nanocloud_automation_due ON nanocloud_automation (next_ms) WHERE deleted = FALSE AND cron IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS nanocloud_credential (name TEXT PRIMARY KEY, revision BIGINT NOT NULL, payload TEXT NOT NULL)",
     "ALTER TABLE nanocloud_session ADD COLUMN IF NOT EXISTS summary TEXT",
+    "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS error TEXT",
+    "ALTER TABLE nanocloud_automation ADD COLUMN IF NOT EXISTS paused BOOLEAN NOT NULL DEFAULT FALSE",
+    "CREATE TABLE IF NOT EXISTS nanocloud_automation_run (automation TEXT NOT NULL, session TEXT NOT NULL, turn BIGINT NOT NULL, fired_at_ms BIGINT NOT NULL, origin TEXT NOT NULL, PRIMARY KEY (automation, session, turn))",
+    "CREATE INDEX IF NOT EXISTS nanocloud_automation_run_recent ON nanocloud_automation_run (automation, fired_at_ms)",
 ];
-pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation WHERE false";
+pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation_run r JOIN nanocloud_automation a ON a.id = r.automation JOIN nanocloud_session_input i ON i.session = r.session WHERE a.paused AND i.error IS NULL AND false";
 
 const SESSION_NEW: &str = "INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id";
 macro_rules! session_columns {
     () => {
-        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), 'idle') FROM nanocloud_session s"
+        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), (SELECT CASE WHEN i.state = 'failed' THEN 'failed' ELSE 'idle' END FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), 'idle'), coalesce((SELECT i.error FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), '') FROM nanocloud_session s"
     };
 }
 const SESSION_ONE: &str = concat!(session_columns!(), " WHERE s.id = $1::text");
@@ -72,16 +90,23 @@ const CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE ses
 const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY seq LIMIT CAST($3::text AS BIGINT)";
 const LOADED: &str = "SELECT harness, model, summary FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
 const SUMMARY: &str = "UPDATE nanocloud_session SET summary = $3::text WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT) RETURNING id";
-const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY turn LIMIT 1";
+const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END, origin FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY turn LIMIT 1";
 const CANCELLED: &str = "SELECT CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND turn = CAST($2::text AS BIGINT)";
-const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
+const SETTLE: &str = "UPDATE nanocloud_session_input SET state = $4::text, error = NULLIF($5::text, '') WHERE session = $1::text AND turn = CAST($3::text AS BIGINT) AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING state";
+const FAIL_OPEN: &str = "UPDATE nanocloud_session_input SET state = 'failed', error = $3::text WHERE session = $1::text AND state IN ('queued', 'started') AND EXISTS (SELECT 1 FROM nanocloud_session s WHERE s.id = $1::text AND s.epoch = CAST($2::text AS BIGINT)) RETURNING CAST(turn AS TEXT)";
 const AUTOMATION_NEW: &str = "WITH s AS (INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) RETURNING id) INSERT INTO nanocloud_automation (id, scope, part, session, prompt, cron, next_ms, hook, created_ms) SELECT substr(md5(random()::text || 'automation' || clock_timestamp()::text), 1, 20), $1::text, CAST($2::text AS INTEGER), s.id, $5::text, NULLIF($6::text, ''), CAST(NULLIF($7::text, '') AS BIGINT), substr(md5(random()::text || 'hook' || clock_timestamp()::text), 1, 32), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) FROM s RETURNING id, session, hook";
-const AUTOMATIONS: &str = "SELECT id, session, prompt, coalesce(cron, ''), coalesce(CAST(next_ms AS TEXT), ''), hook FROM nanocloud_automation WHERE scope = $1::text AND deleted = FALSE ORDER BY created_ms LIMIT CAST($2::text AS BIGINT)";
+const AUTOMATIONS: &str = "SELECT a.id, a.session, a.prompt, coalesce(a.cron, ''), coalesce(CAST(a.next_ms AS TEXT), ''), a.hook, CASE WHEN a.paused THEN '1' ELSE '0' END, coalesce(CAST(l.fired_at_ms AS TEXT), ''), coalesce(CAST(l.turn AS TEXT), ''), coalesce(i.state, ''), CASE WHEN i.cancel THEN '1' ELSE '0' END FROM nanocloud_automation a LEFT JOIN LATERAL (SELECT r.session, r.turn, r.fired_at_ms FROM nanocloud_automation_run r WHERE r.automation = a.id ORDER BY r.fired_at_ms DESC, r.turn DESC LIMIT 1) l ON TRUE LEFT JOIN nanocloud_session_input i ON i.session = l.session AND i.turn = l.turn WHERE a.scope = $1::text AND a.deleted = FALSE ORDER BY a.created_ms LIMIT CAST($2::text AS BIGINT)";
+const AUTOMATION_CRON: &str =
+    "SELECT coalesce(cron, '') FROM nanocloud_automation WHERE id = $1::text AND deleted = FALSE";
+const AUTOMATION_PAUSE: &str = "UPDATE nanocloud_automation SET paused = TRUE WHERE id = $1::text AND deleted = FALSE RETURNING id";
+const AUTOMATION_RESUME: &str = "UPDATE nanocloud_automation SET paused = FALSE, next_ms = CAST(NULLIF($2::text, '') AS BIGINT) WHERE id = $1::text AND deleted = FALSE RETURNING id";
+const AUTOMATION_RUNS: &str = "SELECT CAST(r.fired_at_ms AS TEXT), r.session, CAST(r.turn AS TEXT), r.origin, coalesce(i.state, ''), CASE WHEN i.cancel THEN '1' ELSE '0' END, coalesce(i.error, '') FROM nanocloud_automation_run r LEFT JOIN nanocloud_session_input i ON i.session = r.session AND i.turn = r.turn WHERE r.automation = $1::text ORDER BY r.fired_at_ms DESC, r.turn DESC LIMIT CAST($2::text AS BIGINT)";
+const HOOK_PAUSED: &str = "SELECT id FROM nanocloud_automation WHERE hook = $1::text AND deleted = FALSE AND paused = TRUE";
 const AUTOMATION_DELETE: &str = "UPDATE nanocloud_automation SET deleted = TRUE WHERE id = $1::text AND deleted = FALSE RETURNING id";
-const RUN_BY_ID: &str = "WITH a AS (SELECT session, prompt FROM nanocloud_automation WHERE id = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, CAST(turn AS TEXT)";
-const RUN_BY_HOOK: &str = "WITH a AS (SELECT session, prompt FROM nanocloud_automation WHERE hook = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, CAST(turn AS TEXT)";
-const DUE: &str = "SELECT id, cron, CAST(next_ms AS TEXT), CAST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_automation WHERE deleted = FALSE AND cron IS NOT NULL AND next_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AND CAST(part AS TEXT) = ANY(string_to_array($1::text, ',')) ORDER BY next_ms LIMIT CAST($2::text AS BIGINT)";
-const FIRE: &str = "WITH a AS (UPDATE nanocloud_automation SET next_ms = CAST($3::text AS BIGINT) WHERE id = $1::text AND next_ms = CAST($2::text AS BIGINT) AND deleted = FALSE RETURNING session, prompt), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns) INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', 'cron' FROM t RETURNING session, CAST(turn AS TEXT)";
+const RUN_BY_ID: &str = "WITH a AS (SELECT id, session, prompt FROM nanocloud_automation WHERE id = $1::text AND deleted = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, $3::text FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
+const RUN_BY_HOOK: &str = "WITH a AS (SELECT id, session, prompt FROM nanocloud_automation WHERE hook = $1::text AND deleted = FALSE AND paused = FALSE), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a) || $2::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', $3::text FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, $3::text FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
+const DUE: &str = "SELECT id, cron, CAST(next_ms AS TEXT), CAST(CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS TEXT) FROM nanocloud_automation WHERE deleted = FALSE AND paused = FALSE AND cron IS NOT NULL AND next_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AND CAST(part AS TEXT) = ANY(string_to_array($1::text, ',')) ORDER BY next_ms LIMIT CAST($2::text AS BIGINT)";
+const FIRE: &str = "WITH a AS (UPDATE nanocloud_automation SET next_ms = CAST($3::text AS BIGINT) WHERE id = $1::text AND next_ms = CAST($2::text AS BIGINT) AND deleted = FALSE AND paused = FALSE RETURNING id, session, prompt), t AS (UPDATE nanocloud_session SET turns = turns + 1 WHERE id = (SELECT session FROM a) RETURNING id, turns), i AS (INSERT INTO nanocloud_session_input (session, turn, prompt, created_ms, state, origin) SELECT t.id, t.turns, (SELECT prompt FROM a), CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), 'queued', 'cron' FROM t RETURNING session, turn, created_ms), r AS (INSERT INTO nanocloud_automation_run (automation, session, turn, fired_at_ms, origin) SELECT (SELECT id FROM a), i.session, i.turn, i.created_ms, 'cron' FROM i) SELECT i.session, CAST(i.turn AS TEXT) FROM i";
 const CREDENTIAL: &str =
     "SELECT CAST(revision AS TEXT), payload FROM nanocloud_credential WHERE name = $1::text";
 const CREDENTIAL_FIRST: &str = "INSERT INTO nanocloud_credential (name, revision, payload) VALUES ($1::text, 1, $2::text) ON CONFLICT (name) DO NOTHING RETURNING CAST(revision AS TEXT)";
@@ -109,11 +134,17 @@ struct Route {
 
 type Routes = Arc<Atom<BTreeMap<String, Route>>>;
 
+struct Logins {
+    claude: Result<(), String>,
+    codex: Result<(), String>,
+}
+
 pub struct Engine {
     settings: Settings,
     sql: Arc<PgSql>,
-    runtime: Nanocode,
-    logs: nanocode::gates::GateLogs,
+    runtime: Option<Nanocode>,
+    logins: Logins,
+    logs: GateLogs,
     routes: Routes,
     me: String,
 }
@@ -239,10 +270,8 @@ impl ClaudeSubscriptionHost for Credentials {
     fn load<'a>(
         &'a self,
         key: &'a str,
-    ) -> nanocode::claude::ClaudeAuthFuture<
-        'a,
-        Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>,
-    > {
+    ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionStoreValue, ClaudeSubscriptionHostError>>
+    {
         Box::pin(async move {
             let (revision, payload) = Credentials::load(self, key)
                 .await
@@ -256,10 +285,7 @@ impl ClaudeSubscriptionHost for Credentials {
         key: &'a str,
         expected_revision: u64,
         payload: &'a str,
-    ) -> nanocode::claude::ClaudeAuthFuture<
-        'a,
-        Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>,
-    > {
+    ) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionCommit, ClaudeSubscriptionHostError>> {
         Box::pin(async move {
             match self.swap(key, expected_revision, payload).await {
                 Ok(Ok(revision)) => Ok(ClaudeSubscriptionCommit::Committed(revision)),
@@ -272,10 +298,8 @@ impl ClaudeSubscriptionHost for Credentials {
     fn request(
         &self,
         request: ClaudeSubscriptionHttpRequest,
-    ) -> nanocode::claude::ClaudeAuthFuture<
-        '_,
-        Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError>,
-    > {
+    ) -> ClaudeAuthFuture<'_, Result<ClaudeSubscriptionHttpResponse, ClaudeSubscriptionHostError>>
+    {
         Box::pin(async move {
             request
                 .send(&self.http)
@@ -395,6 +419,34 @@ fn codex_seed(auth: &Value) -> Result<ChatGptCredentialSeed, String> {
     ))
 }
 
+async fn codex_client(
+    credentials: Arc<Credentials>,
+    seed: Option<ChatGptCredentialSeed>,
+) -> Result<OpenAi, String> {
+    let codex = ChatGptSubscription::open(CodexCredentials(credentials), CODEX_KEY, seed)
+        .await
+        .map_err(|error| format!("Codex login unusable: {error}"))?;
+    let auth = codex
+        .authorization()
+        .await
+        .map_err(|error| format!("Codex login unusable: {error}"))?;
+    OpenAi::builder(auth)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))
+}
+
+const fn permanent(error: &NanocodeError) -> bool {
+    matches!(
+        error,
+        NanocodeError::InvalidRequest(_)
+            | NanocodeError::InvalidCheckpoint(_)
+            | NanocodeError::CheckpointFamilyMismatch { .. }
+            | NanocodeError::CheckpointLineageMismatch
+            | NanocodeError::ReplayedCheckpointUnavailable
+            | NanocodeError::UnsupportedCapability { .. }
+    )
+}
+
 impl Engine {
     pub async fn open(
         settings: Settings,
@@ -402,16 +454,15 @@ impl Engine {
         me: String,
         output_bytes: usize,
     ) -> Result<Arc<Self>, String> {
-        let gates = nanocode::gates::log::SqlGates::log(Arc::clone(&sql))
+        let gates = nanocode_gatelog::SqlGates::log(Arc::clone(&sql))
             .await
             .map_err(|error| format!("gate log: {error}"))?;
-        let (store, logs) = nanocode::gates::gate_sessions(
+        let (store, logs) = nanocode_agent_host::gate_sessions(
             Arc::new(gates),
-            Arc::new(nanocode::gates::ClaudeExtract::new(Vec::new())),
+            Arc::new(ClaudeExtract::new(Vec::new())),
         );
-        let store =
-            nanocode::session_store(store).map_err(|error| format!("session store: {error}"))?;
-        let http = nanocode::ClaudeClient::http_client();
+        let store = nanocode_agent::session_store::<Defaults, _>(store)
+            .map_err(|error| format!("session store: {error}"))?;
         let credentials = Arc::new(Credentials {
             sql: Arc::clone(&sql),
             http: nanocode_http::client(),
@@ -430,27 +481,53 @@ impl Engine {
                 eprintln!("nanocloud: claude credentials seeded={}", seeded.is_ok());
             }
         }
-        let subscription = ClaudeSubscription::new(
-            Arc::clone(&credentials) as Arc<dyn ClaudeSubscriptionHost>,
-            CLAUDE_KEY,
-            ClaudeSubscriptionConfig::default(),
-        )
-        .map_err(|error| format!("claude subscription: {error}"))?;
-        let claude = nanocode::ClaudeClient::subscription(http, Arc::new(subscription));
+        let claude_stored = credentials
+            .load(CLAUDE_KEY)
+            .await
+            .map_err(|error| format!("credentials: {error}"))?
+            .1
+            .is_some();
+        let claude = if claude_stored {
+            let subscription = ClaudeSubscription::new(
+                Arc::clone(&credentials) as Arc<dyn ClaudeSubscriptionHost>,
+                CLAUDE_KEY,
+                ClaudeSubscriptionConfig::default(),
+            )
+            .map_err(|error| format!("claude subscription: {error}"))?;
+            Ok(ClaudeClient::subscription(
+                ClaudeClient::http_client(),
+                Arc::new(subscription),
+            ))
+        } else {
+            Err("no Claude login: put Claude Code's .credentials.json at claude.json in the credentials directory".to_owned())
+        };
         let seed = read_json(settings.credentials.as_ref(), "codex.json")?
             .map(|auth| codex_seed(&auth))
             .transpose()?;
-        let codex =
-            ChatGptSubscription::open(CodexCredentials(Arc::clone(&credentials)), CODEX_KEY, seed)
-                .await
-                .map_err(|error| format!("codex subscription: {error}"))?;
-        let auth = codex
-            .authorization()
+        let codex_stored = credentials
+            .load(CODEX_KEY)
             .await
-            .map_err(|error| format!("codex authorization: {error}"))?;
-        let openai = nanocode::OpenAi::builder(auth)
-            .build()
-            .map_err(|error| format!("openai client: {error}"))?;
+            .map_err(|error| format!("credentials: {error}"))?
+            .1
+            .is_some();
+        let openai = if seed.is_some() || codex_stored {
+            codex_client(Arc::clone(&credentials), seed).await
+        } else {
+            Err(
+                "no Codex login: put Codex's auth.json at codex.json in the credentials directory"
+                    .to_owned(),
+            )
+        };
+        let logins = Logins {
+            claude: claude.as_ref().map(|_| ()).map_err(Clone::clone),
+            codex: openai.as_ref().map(|_| ()).map_err(Clone::clone),
+        };
+        for (name, login) in [("claude", &logins.claude), ("codex", &logins.codex)] {
+            match login {
+                Ok(()) => eprintln!("nanocloud: {name} login ready"),
+                Err(error) => eprintln!("nanocloud: {name} sessions will fail: {error}"),
+            }
+        }
         let routes: Routes = Arc::new(Atom::new(BTreeMap::new()));
         let shell = FunctionTool::new(
             SHELL_TOOL,
@@ -472,22 +549,35 @@ impl Engine {
             .tool(shell)
             .build()
             .map_err(|error| format!("tools: {error}"))?;
-        let runtime = Nanocode::builder()
-            .claude(nanocode::ClaudeHarness::new(claude).direct_tools_for(|_| true))
-            .openai(nanocode::CodexHarness::new(openai))
-            .tools(tools)
-            .without_cua()
-            .runner_management(false)
-            .thinking(Thinking::Low)
-            .durability(store.clone())
-            .gate_turns(Arc::clone(logs.facts()))
-            .build_async()
-            .await
-            .map_err(|error| format!("runtime: {error}"))?;
+        let runtime = match (claude, openai) {
+            (Err(_), Err(_)) => None,
+            (claude, openai) => {
+                let mut builder = Nanocode::builder();
+                if let Ok(claude) = claude {
+                    builder = builder.claude(ClaudeHarness::new(claude).direct_tools_for(|_| true));
+                }
+                if let Ok(openai) = openai {
+                    builder = builder.openai(CodexHarness::new(openai));
+                }
+                Some(
+                    builder
+                        .tools(tools)
+                        .without_cua()
+                        .runner_management(false)
+                        .thinking(Thinking::Low)
+                        .durability(store.clone())
+                        .gate_turns(Arc::clone(logs.facts()))
+                        .build_async()
+                        .await
+                        .map_err(|error| format!("runtime: {error}"))?,
+                )
+            }
+        };
         Ok(Arc::new(Self {
             settings,
             sql,
             runtime,
+            logins,
             logs,
             routes,
             me,
@@ -530,13 +620,19 @@ impl Engine {
         .map_err(|error| error.to_string())
     }
 
-    async fn settle(&self, claimed: &Claimed, turn: u64, state: &str) -> Result<bool, String> {
+    async fn settle(
+        &self,
+        claimed: &Claimed,
+        turn: u64,
+        state: &str,
+        error: &str,
+    ) -> Result<bool, String> {
         let (epoch, turn) = (claimed.epoch.to_string(), turn.to_string());
         one(
             &*self.sql,
             "nanocloud_input_settle",
             SETTLE,
-            &[&claimed.id, &epoch, &turn, state],
+            &[&claimed.id, &epoch, &turn, state, error],
         )
         .await
         .map(|rows| !rows.is_empty())
@@ -560,6 +656,35 @@ impl Engine {
             == Some("1"))
     }
 
+    async fn fail(&self, claimed: &Claimed, error: String) -> Result<(), String> {
+        eprintln!("nanocloud: session {} cannot open: {error}", claimed.id);
+        if !self
+            .emit(claimed, 0, "session.failed", &json!({ "error": error }))
+            .await?
+        {
+            return Ok(());
+        }
+        let epoch = claimed.epoch.to_string();
+        let turns = one(
+            &*self.sql,
+            "nanocloud_input_fail",
+            FAIL_OPEN,
+            &[&claimed.id, &epoch, &error],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        for row in &turns {
+            let turn = number(row, 0).map_err(|error| error.to_string())?;
+            if !self
+                .emit(claimed, turn, "turn.failed", &json!({ "error": error }))
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     async fn driving(self: Arc<Self>, host: Arc<dyn Host>, claimed: Claimed) -> Result<(), String> {
         let epoch = claimed.epoch.to_string();
         let rows = one(
@@ -576,6 +701,31 @@ impl Engine {
         let harness = cell(row, 0).map_err(|error| error.to_string())?.to_owned();
         let model = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
         let summary = row.get(2).cloned().flatten();
+        let family = match HarnessFamily::from_str(&harness) {
+            Ok(family) => family,
+            Err(error) => {
+                return self
+                    .fail(&claimed, format!("harness {harness}: {error}"))
+                    .await;
+            }
+        };
+        let login = if family == HarnessFamily::Claude {
+            self.logins.claude.clone()
+        } else if family == HarnessFamily::Codex {
+            self.logins.codex.clone()
+        } else {
+            Err(format!(
+                "this server runs claude and codex sessions, not {harness}"
+            ))
+        };
+        if let Err(error) = login {
+            return self.fail(&claimed, error).await;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return self
+                .fail(&claimed, "this server has no agent runtime".to_owned())
+                .await;
+        };
         self.routes.update(|routes| {
             routes.insert(
                 claimed.id.clone(),
@@ -596,10 +746,18 @@ impl Engine {
             .await
             .map_err(|error| format!("gate log: {error}"))?;
         let opened = if resumed {
-            let summary =
-                summary.ok_or("the gate log holds this session but no summary was saved")?;
-            let summary: StateSummary = serde_json::from_str(&summary)
-                .map_err(|error| format!("saved summary: {error}"))?;
+            let Some(summary) = summary else {
+                return self
+                    .fail(
+                        &claimed,
+                        "the gate log holds this session but no summary was saved".to_owned(),
+                    )
+                    .await;
+            };
+            let summary: StateSummary = match serde_json::from_str(&summary) {
+                Ok(summary) => summary,
+                Err(error) => return self.fail(&claimed, format!("saved summary: {error}")).await,
+            };
             GateStateStore::new(Arc::clone(self.logs.facts()))
                 .remember_summaries(vec![KnownSummary {
                     state_id: claimed.id.clone(),
@@ -608,18 +766,22 @@ impl Engine {
                 }])
                 .await
                 .map_err(|error| format!("remember summary: {error}"))?;
-            self.runtime.open_session(&claimed.id).await
+            runtime.open_session(&claimed.id).await
         } else {
-            let family =
-                HarnessFamily::from_str(&harness).map_err(|error| format!("harness: {error}"))?;
-            self.runtime
+            runtime
                 .spawn()
                 .session_id(claimed.id.clone())
                 .harness_model(ModelSelection::new(family, model))
                 .build()
                 .await
         };
-        let (agent, _events) = opened.map_err(|error| format!("open session: {error}"))?;
+        let (agent, _events) = match opened {
+            Ok(opened) => opened,
+            Err(error) if permanent(&error) => {
+                return self.fail(&claimed, format!("open session: {error}")).await;
+            }
+            Err(error) => return Err(format!("open session: {error}")),
+        };
         if !self.save_summary(&claimed).await? {
             return Ok(());
         }
@@ -654,11 +816,12 @@ impl Engine {
             let prompt = cell(row, 1).map_err(|error| error.to_string())?.to_owned();
             let started = cell(row, 2).map_err(|error| error.to_string())? == "started";
             let cancel = cell(row, 3).map_err(|error| error.to_string())? == "1";
+            let origin = cell(row, 4).map_err(|error| error.to_string())?.to_owned();
             if cancel && !started {
                 if !self
                     .emit(&claimed, turn, "turn.cancelled", &json!({}))
                     .await?
-                    || !self.settle(&claimed, turn, "cancelled").await?
+                    || !self.settle(&claimed, turn, "cancelled", "").await?
                 {
                     return Ok(());
                 }
@@ -670,9 +833,14 @@ impl Engine {
                 "turn.started"
             };
             if !self
-                .emit(&claimed, turn, kind, &json!({ "epoch": claimed.epoch }))
+                .emit(
+                    &claimed,
+                    turn,
+                    kind,
+                    &json!({ "epoch": claimed.epoch, "prompt": prompt, "origin": origin }),
+                )
                 .await?
-                || !self.settle(&claimed, turn, "started").await?
+                || !self.settle(&claimed, turn, "started", "").await?
             {
                 return Ok(());
             }
@@ -684,12 +852,17 @@ impl Engine {
             let Some(ended) = ended.transpose() else {
                 return Ok(());
             };
-            let (kind, state, data) = match ended {
-                Ok(message) => ("turn.done", "done", json!({ "final_message": message })),
-                Err(error) => ("turn.failed", "failed", json!({ "error": error })),
+            let (kind, state, data, error) = match ended {
+                Ok(message) => (
+                    "turn.done",
+                    "done",
+                    json!({ "final_message": message }),
+                    String::new(),
+                ),
+                Err(error) => ("turn.failed", "failed", json!({ "error": error }), error),
             };
             if !self.emit(&claimed, turn, kind, &data).await?
-                || !self.settle(&claimed, turn, state).await?
+                || !self.settle(&claimed, turn, state, &error).await?
                 || !self.save_summary(&claimed).await?
             {
                 return Ok(());
@@ -795,6 +968,9 @@ impl Engine {
             (Method::Post, ["automations"]) => self.automate(host, request, out).await,
             (Method::Get, ["automations"]) => self.automations(query, out).await,
             (Method::Post, ["automations", id, "delete"]) => self.delete(id, out).await,
+            (Method::Post, ["automations", id, "pause"]) => self.pause(id, out).await,
+            (Method::Post, ["automations", id, "resume"]) => self.resume(id, out).await,
+            (Method::Get, ["automations", id, "runs"]) => self.runs(id, out).await,
             (Method::Post, ["automations", id, "run"]) => {
                 self.fire(RUN_BY_ID, id, request, "manual", out).await
             }
@@ -1005,17 +1181,99 @@ impl Engine {
         let listed = rows
             .iter()
             .map(|row| {
+                let paused = cell(row, 6)? == "1";
+                let last_run = match cell(row, 7)?.parse::<u64>() {
+                    Ok(fired_at_ms) => json!({
+                        "fired_at_ms": fired_at_ms,
+                        "turn": number(row, 8)?,
+                        "outcome": outcome(cell(row, 9)?, cell(row, 10)? == "1"),
+                    }),
+                    Err(_) => Value::Null,
+                };
                 Ok(json!({
                     "id": cell(row, 0)?,
                     "session": cell(row, 1)?,
                     "prompt": cell(row, 2)?,
                     "cron": cell(row, 3)?,
-                    "next_ms": cell(row, 4)?.parse::<u64>().ok(),
+                    "next_ms": if paused { None } else { cell(row, 4)?.parse::<u64>().ok() },
                     "hook": cell(row, 5)?,
+                    "paused": paused,
+                    "last_run": last_run,
                 }))
             })
             .collect::<Result<Vec<_>, Fault>>()?;
         reply(out, &json!({ "automations": listed }))
+    }
+
+    async fn pause(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let rows = self
+            .query("nanocloud_automation_pause", AUTOMATION_PAUSE, &[id])
+            .await?;
+        if rows.is_empty() {
+            return Err(Fault::Missing);
+        }
+        reply(out, &json!({ "id": id, "paused": true, "next_ms": null }))
+    }
+
+    async fn resume(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let rows = self
+            .query("nanocloud_automation_cron", AUTOMATION_CRON, &[id])
+            .await?;
+        let cron = rows
+            .first()
+            .map(|row| cell(row, 0))
+            .transpose()?
+            .ok_or(Fault::Missing)?;
+        let next = if cron.is_empty() {
+            String::new()
+        } else {
+            Cron::parse(cron)
+                .and_then(|cron| cron.after(now_ms()))
+                .ok_or(Fault::Bad("cron"))?
+                .to_string()
+        };
+        let rows = self
+            .query(
+                "nanocloud_automation_resume",
+                AUTOMATION_RESUME,
+                &[id, &next],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Err(Fault::Missing);
+        }
+        reply(
+            out,
+            &json!({ "id": id, "paused": false, "next_ms": next.parse::<u64>().ok() }),
+        )
+    }
+
+    async fn runs(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
+        identifier(id)?;
+        let limit = self.settings.page_rows.to_string();
+        let rows = self
+            .query("nanocloud_automation_runs", AUTOMATION_RUNS, &[id, &limit])
+            .await?;
+        let runs = rows
+            .iter()
+            .map(|row| {
+                let mut run = json!({
+                    "fired_at_ms": number(row, 0)?,
+                    "session": cell(row, 1)?,
+                    "turn": number(row, 2)?,
+                    "origin": cell(row, 3)?,
+                    "outcome": outcome(cell(row, 4)?, cell(row, 5)? == "1"),
+                });
+                let error = cell(row, 6)?;
+                if !error.is_empty() {
+                    run["error"] = Value::from(error);
+                }
+                Ok(run)
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
+        reply(out, &json!({ "id": id, "runs": runs }))
     }
 
     async fn delete(&self, id: &str, out: &mut Out) -> Result<u16, Fault> {
@@ -1051,7 +1309,17 @@ impl Engine {
                 &[key, &extra, origin],
             )
             .await?;
-        let row = rows.first().ok_or(Fault::Missing)?;
+        let Some(row) = rows.first() else {
+            if statement == RUN_BY_HOOK
+                && !self
+                    .query("nanocloud_hook_paused", HOOK_PAUSED, &[key])
+                    .await?
+                    .is_empty()
+            {
+                return Err(Fault::Conflict("paused"));
+            }
+            return Err(Fault::Missing);
+        };
         reply(
             out,
             &json!({ "session": cell(row, 0)?, "turn": number(row, 1)? }),
@@ -1122,6 +1390,7 @@ impl Engine {
 
 enum Fault {
     Bad(&'static str),
+    Conflict(&'static str),
     Missing,
     Store,
     Large,
@@ -1137,6 +1406,7 @@ fn answer(fault: Fault, out: &mut Out) -> u16 {
     out.clear();
     let (status, kind) = match fault {
         Fault::Bad(field) => (400, field),
+        Fault::Conflict(kind) => (409, kind),
         Fault::Missing => (404, "not_found"),
         Fault::Store => (503, "store"),
         Fault::Large => (507, "response_bytes"),
@@ -1233,12 +1503,22 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+fn outcome(state: &str, cancel: bool) -> &str {
+    match (state, cancel) {
+        ("started", false) => "running",
+        ("queued" | "started", true) => "cancelling",
+        ("", _) => "unknown",
+        (other, _) => other,
+    }
+}
+
 fn session(row: &[Option<String>]) -> Result<Value, Fault> {
     let state = match cell(row, 9)? {
         "started" => "running",
         other => other,
     };
-    Ok(json!({
+    let error = cell(row, 10)?;
+    let mut session = json!({
         "id": cell(row, 0)?,
         "scope": cell(row, 1)?,
         "harness": cell(row, 2)?,
@@ -1249,7 +1529,11 @@ fn session(row: &[Option<String>]) -> Result<Value, Fault> {
         "turns": number(row, 7)?,
         "events": number(row, 8)?,
         "state": state,
-    }))
+    });
+    if state == "failed" && !error.is_empty() {
+        session["error"] = Value::from(error);
+    }
+    Ok(session)
 }
 
 fn now_ms() -> u64 {

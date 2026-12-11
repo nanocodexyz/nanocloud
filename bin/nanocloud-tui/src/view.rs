@@ -26,7 +26,7 @@ const HELP: [(&str, &str); 21] = [
     ("/", "filter by title"),
     (
         "tab",
-        "sessions or automations (enter opens its session, r runs it now)",
+        "sessions or automations (enter opens its session, r runs it now, p pauses or resumes)",
     ),
     ("ctrl+r", "reload"),
     (
@@ -466,7 +466,11 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
             automation.cron.as_str()
         };
         let x = paint.text(list.x + 2, y, &clip(cron, 12), 12, muted);
-        let right = next_run(automation).unwrap_or_default();
+        let right = if automation.paused {
+            "paused".to_owned()
+        } else {
+            next_run(automation).unwrap_or_default()
+        };
         let right_width = u16::try_from(width(&right)).unwrap_or(0);
         let room = list.right().saturating_sub(x + 1 + right_width + 2);
         let style = if selected {
@@ -498,7 +502,14 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
     let text = Style::new().fg(app.theme.text());
     let mut y = side.y;
     let mut facts = vec![schedule(automation)];
-    facts.extend(next_run(automation));
+    if automation.paused {
+        facts.push("paused".to_owned());
+    } else {
+        facts.extend(next_run(automation));
+    }
+    if let Some(run) = &automation.last_run {
+        facts.push(format!("last run {} {}", age(run.fired_at_ms), run.outcome));
+    }
     paint.text(side.x + 1, y, &facts.join(" · "), side.width, muted);
     y += 1;
     let known = app
@@ -528,6 +539,49 @@ fn automations(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
             break;
         }
         paint.text(side.x + 1, y, &clip(line, room), side.width, text);
+        y += 1;
+    }
+    let runs = app
+        .home
+        .runs
+        .as_ref()
+        .filter(|(id, _)| *id == automation.id)
+        .map(|(_, runs)| runs.as_slice());
+    let Some(runs) = runs else {
+        return;
+    };
+    y += 1;
+    if y >= side.bottom() {
+        return;
+    }
+    let heading = if runs.is_empty() {
+        "no runs yet".to_owned()
+    } else {
+        format!("Runs · {}", runs.len())
+    };
+    paint.text(side.x + 1, y, &heading, side.width, muted);
+    y += 1;
+    for run in runs {
+        if y >= side.bottom() {
+            break;
+        }
+        let mut line = format!(
+            "{:>4} · turn {} · {} · {}",
+            age(run.fired_at_ms),
+            run.turn,
+            run.origin,
+            run.outcome
+        );
+        if !run.error.is_empty() {
+            line.push_str(" · ");
+            line.push_str(&run.error);
+        }
+        let style = if run.outcome == "failed" {
+            Style::new().fg(Color::Red)
+        } else {
+            text
+        };
+        paint.text(side.x + 1, y, &clip(&line, room), side.width, style);
         y += 1;
     }
 }
@@ -795,7 +849,7 @@ fn hints(app: &App, paint: &mut Paint<'_, '_>, area: Rect) {
     let text = match app.tab() {
         None if app.home.filtering => "type to filter · enter keeps it · esc clears",
         None if app.home.pane == Pane::Automations => {
-            "j/k move · enter opens its session · r run now · ctrl+r reload · tab sessions · ? help"
+            "j/k move · enter opens its session · r run now · p pause · ctrl+r reload · tab sessions · ? help"
         }
         None => {
             "j/k move · enter open · n new · p preview · v review · / filter · tab automations · ? help · q quit"

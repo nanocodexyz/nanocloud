@@ -1,6 +1,6 @@
 # nanocloud
 
-Horizontally scalable Rust scope services on Postgres 19, built like nanocode: TigerStyle, bounded and preallocated, and no dependencies outside the nanocode org (a registry package in `Cargo.lock` must be one nanocode itself locks at the pinned rev, with the same version and checksum). One Helm chart runs the whole thing on Kubernetes, with hands that are either sandboxless or kata VMs, as in Pyramid.
+Horizontally scalable Rust scope services on Postgres 19, built like nanocode: TigerStyle, bounded and preallocated, and no dependencies outside the nanocode org (`Cargo.lock` has no registry packages). One Helm chart runs the whole thing on Kubernetes, with hands that are either sandboxless or kata VMs, as in Pyramid.
 
 ## Architecture
 
@@ -46,12 +46,12 @@ With `platform=1` a replica also runs Claude and Codex agent sessions through na
 |---|---|---|---|
 | POST | `/v1/sessions` | `{"scope","harness":"claude"\|"codex","model"?}` | `{"id","scope","harness","model"}`; `model` defaults to the harness's first model |
 | GET | `/v1/sessions?scope=S` | | `{"sessions":[session]}` |
-| GET | `/v1/sessions/{id}` | | `{"id","scope","harness","model","created_ms","epoch","node","turns","events","state"}` |
+| GET | `/v1/sessions/{id}` | | `{"id","scope","harness","model","created_ms","epoch","node","turns","events","state","error"?}` |
 | POST | `/v1/sessions/{id}/prompt` | `{"prompt"}` | `{"id","turn"}`, queued behind earlier turns |
 | POST | `/v1/sessions/{id}/cancel` | | `{"id","cancelled":[turn]}`: every queued or running turn |
 | GET | `/v1/sessions/{id}/events?after=N&wait_ms=W` | | `{"events":[{"seq","at_ms","turn","kind","data"}],"next"}`, at most `events_page` events after `N`, waiting up to `W` ms (at most `events_wait_ms_max`, 20 s) for the first |
 
-`state` is `idle`, `queued` or `started`. `seq` is dense per session from 1, and `next` is the `after` to poll with. Event kinds: `session.opened` `{"epoch","part","lease","node","resumed"}` each time a replica claims the session, `turn.started` or `turn.resumed` `{"epoch"}`, `assistant.delta` and `reasoning.delta` `{"text"}` coalesced every 250 ms, nanocode's own `tool.call`, `tool.result`, `assistant.message` and `run.error` payloads, then `turn.done` `{"final_message"}`, `turn.failed` `{"error"}` or `turn.cancelled`, and `session.idle` when the driver lets the session go. An event whose data does not fit in `event_bytes` is stored as `{"omitted_bytes":N}`, and a page shows one that does not fit its response as the same. A tool's output is cut to `tool_bytes`.
+`state` is `queued` or `running` while a turn waits or runs, else `failed` with its `error` when the latest turn failed, else `idle`. `seq` is dense per session from 1, and `next` is the `after` to poll with. Event kinds: `session.opened` `{"epoch","part","lease","node","resumed"}` each time a replica claims the session, `turn.started` or `turn.resumed` `{"epoch","prompt","origin"}` (`origin` is `api`, `cron`, `manual` or `hook`), `assistant.delta` and `reasoning.delta` `{"text"}` coalesced every 250 ms, nanocode's own `tool.call`, `tool.result`, `assistant.message` and `run.error` payloads, then `turn.done` `{"final_message"}`, `turn.failed` `{"error"}` or `turn.cancelled`, and `session.idle` when the driver lets the session go. A session that cannot open (its harness has no login on this server, or the runtime rejects its saved state) gets `session.failed` `{"error"}` and `turn.failed` for each waiting turn instead of being retried; a later prompt tries again. A transient failure (Postgres, the network) leaves the turn queued for the next claim. An event whose data does not fit in `event_bytes` is stored as `{"omitted_bytes":N}`, and a page shows one that does not fit its response as the same. A tool's output is cut to `tool_bytes`.
 
 ## Automations
 
@@ -60,16 +60,19 @@ An automation owns one session and appends its prompt to it as a new turn on a c
 | Method | Path | Body | Answer |
 |---|---|---|---|
 | POST | `/v1/automations` | `{"scope","prompt","harness"?,"model"?,"cron"?}` | `{"id","session","hook","cron","next_ms"}` |
-| GET | `/v1/automations?scope=S` | | `{"automations":[{"id","session","prompt","cron","next_ms","hook"}]}` |
+| GET | `/v1/automations?scope=S` | | `{"automations":[{"id","session","prompt","cron","next_ms","hook","paused","last_run":{"fired_at_ms","turn","outcome"}\|null}]}` |
+| GET | `/v1/automations/{id}/runs` | | `{"id","runs":[{"fired_at_ms","session","turn","origin","outcome","error"?}]}`, newest first, at most `page_rows` |
 | POST | `/v1/automations/{id}/run` | any text, optional | `{"session","turn"}` |
+| POST | `/v1/automations/{id}/pause` | | `{"id","paused":true,"next_ms":null}` |
+| POST | `/v1/automations/{id}/resume` | | `{"id","paused":false,"next_ms"}` |
 | POST | `/v1/automations/{id}/delete` | | `{"id","deleted":true}` |
 | POST | `/v1/hooks/{hook}` | any text, optional | `{"session","turn"}` |
 
-Cron is five fields in UTC (`*`, numbers, ranges, lists and `/step`). The replica holding the automation's partition fires a due tick by moving `next_ms` forward with a compare-and-swap in the same statement that queues the turn, so a tick fires once even when two replicas briefly both think they hold the partition, and after downtime the missed ticks fire once together. A run or hook appends its request body to the prompt after a blank line. `hook` is a 32-character secret: anyone who has it can fire the automation.
+Cron is five fields in UTC (`*`, numbers, ranges, lists and `/step`). The replica holding the automation's partition fires a due tick by moving `next_ms` forward with a compare-and-swap in the same statement that queues the turn, so a tick fires once even when two replicas briefly both think they hold the partition, and after downtime the missed ticks fire once together. A run or hook appends its request body to the prompt after a blank line. `hook` is a 32-character secret: anyone who has it can fire the automation. A paused automation fires no ticks and its hook answers 409 `paused`, while `run` still works; resuming schedules the next tick from now, so ticks missed while paused do not fire. Every firing records a run in the same statement that queues its turn, and a run's `outcome` is its turn's: `queued`, `running`, `cancelling`, `done`, `failed` or `cancelled`.
 
 ## Credentials
 
-Sessions sign in with a Claude subscription and a ChatGPT (Codex) subscription, not API keys. `credentials=DIR` (the chart mounts `platform.credentialsSecret` there) seeds Postgres from `DIR/claude.json` (Claude Code's ``/.claude/.credentials.json`) and `DIR/codex.json` (Codex's ``/.codex/auth.json`) when Postgres has none yet; after that Postgres is the source of truth. With `platform=1`, `serve` refuses to start until Postgres or `DIR` holds a Codex login. A replica refreshes an expiring token and writes the result back with a compare-and-swap on the credential's revision, so replicas never race two refreshes onto one rotating refresh token, and the others read the new one. Refreshing rotates the refresh token away from wherever the files were copied from, which then has to sign in again: give nanocloud a login of its own (`claude setup-token`, a separate `codex login`) rather than a copy of one in use.
+Sessions sign in with a Claude subscription and a ChatGPT (Codex) subscription, not API keys. `credentials=DIR` (the chart mounts `platform.credentialsSecret` there) seeds Postgres from `DIR/claude.json` (Claude Code's ``/.claude/.credentials.json`) and `DIR/codex.json` (Codex's ``/.codex/auth.json`) when Postgres has none yet; after that Postgres is the source of truth. With `platform=1`, `serve` starts with a Claude login, a Codex login, both or neither, and logs which it has; a session of a harness with no login fails with `session.failed` naming the missing file. A replica refreshes an expiring token and writes the result back with a compare-and-swap on the credential's revision, so replicas never race two refreshes onto one rotating refresh token, and the others read the new one. Refreshing rotates the refresh token away from wherever the files were copied from, which then has to sign in again: give nanocloud a login of its own (`claude setup-token`, a separate `codex login`) rather than a copy of one in use.
 
 ## Hands
 
@@ -128,18 +131,19 @@ target/release/nanocloud-tui login     # check the server and scope and save the
 
 The server comes from `--url`, `NANOCLOUD_URL`, the address saved by `login`, then `http://127.0.0.1:8080`; the scope from `--scope`, `NANOCLOUD_SCOPE`, the saved scope, then `default`; a bearer token, for a server behind an auth proxy, from `NANOCLOUD_TOKEN` or the saved token (`l` on the home screen sets one).
 
-Home lists sessions as Running (queued or started) and Recent, newest first, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); a session whose turn failed while you watched it shows under Needs you. `tab` switches to automations, with each one's schedule, next run, prompt and session: `enter` opens its session and `r` runs it now. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a prompt (queued as the next turn while one runs), `esc` twice cancels the running and queued turns, `v` or `/review` shows as diffs the `apply_patch` patches the agent ran through `sandbox_shell` (and Claude `Edit`/`MultiEdit`/`Write` calls) that did not fail, and `?` lists every key. A turn shows its prompt when `turn.started` carries one, and a `turn N` divider otherwise; the title is the first prompt line.
+Home lists sessions as Running (queued or started) and Recent, newest first, with a preview beside the list (`p`), a review of a session's file edits (`v`) and a filter (`/`); a session whose latest turn failed (`state` `failed`) shows under Needs you. `tab` switches to automations, with each one's schedule, next run or `paused`, prompt, session and recent runs: `enter` opens its session, `r` runs it now and `p` pauses or resumes it. `n` starts a session (`tab` picks claude or codex), `enter` opens one in a tab, and `alt+1..9`, `gt`/`gT` and `ctrl+w` move between and close tabs. In a session, `enter` sends a prompt (queued as the next turn while one runs), `esc` twice cancels the running and queued turns, `v` or `/review` shows as diffs the `apply_patch` patches the agent ran through `sandbox_shell` (and Claude `Edit`/`MultiEdit`/`Write` calls) that did not fail, and `?` lists every key. A turn shows its prompt when `turn.started` carries one, and a `turn N` divider otherwise; the title is the first prompt line.
 
 Every request counts against the server, so the client asks only for what the screen needs and shows the running count in its header:
 
 | Action | Requests |
 | --- | --- |
-| start | 1 `GET /v1/sessions?scope=` (automations load when their tab opens: 1 `GET /v1/automations?scope=`) |
+| start | 1 `GET /v1/sessions?scope=` (automations load when their tab opens: 1 `GET /v1/automations?scope=`, then 1 `GET runs` for each automation selected) |
 | preview | 1 `GET events?after=0&wait_ms=0`, cached until the session's `events` count changes |
 | open a session | 1 long poll; a previewed session reuses its preview and starts waiting at its cursor |
 | live tab | 1 `GET events?after=N&wait_ms=20000` in flight, so an idle tab costs 3 a minute; while a turn streams, each answer is followed by a 250 ms pause so events arrive in batches |
 | new session | 2: `POST /v1/sessions`, then `POST prompt` |
 | send, cancel, run now | 1 each, applied locally without reloading the list |
+| pause, resume | 2: `POST pause` or `resume`, then `GET /v1/automations` |
 | review | 0, built from the events the tab already has |
 | back home | 1 `GET /v1/sessions` when the list is older than 30 s |
 

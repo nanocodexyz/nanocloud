@@ -259,7 +259,7 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
         sql.transaction("nanocloud_migrate_platform", &tables)
             .await
             .map_err(|error| format!("migrate platform: {error}"))?;
-        nanocode::gates::log::SqlGates::log(Arc::clone(&sql))
+        nanocode_gatelog::SqlGates::log(Arc::clone(&sql))
             .await
             .map_err(|error| format!("migrate gate log: {error}"))?;
         println!("migrated parts={parts} shards={}", pools.len());

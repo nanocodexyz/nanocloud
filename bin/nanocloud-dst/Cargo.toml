@@ -18,4 +18,4 @@ nanocode-partitions.workspace = true
 nanocode-scope.workspace = true
 nanocode-sync.workspace = true
 serde_json.workspace = true
-turnlog = { package = "nanocode-turnlog", git = "https://github.com/nanocodexyz/nanocode", rev = "0273de9cf71ee44a837a0be4a28954870f2ca04e" }
+turnlog = { package = "nanocode-turnlog", git = "https://github.com/nanocodexyz/nanocode", rev = "4ecd46968be0ef8630cd8090897bccb5e9899b49" }

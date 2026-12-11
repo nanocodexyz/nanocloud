@@ -14,7 +14,7 @@ use nanocode_tui::theme::Theme;
 use nanocode_tui::transcript::{CellKind, NoticeLevel, Transcript};
 use nanocode_tui::ui::text::Line;
 
-use crate::api::{Answer, Api, ApiError, Automation, Event, Page, Session, WAIT_MS};
+use crate::api::{Answer, Api, ApiError, Automation, Event, Page, Run, Session, WAIT_MS};
 use crate::config;
 use crate::model::{Log, needs_you, running, title_of};
 
@@ -40,6 +40,8 @@ pub enum Msg {
     Preview(String, u64, Answer<Page>),
     Automations(Answer<Vec<Automation>>),
     Ran(Answer<(String, u64)>),
+    Paused(String, Answer<bool>),
+    Runs(String, Answer<Vec<Run>>),
     SignedIn(String, Answer<Vec<Session>>),
 }
 
@@ -131,6 +133,8 @@ pub struct Home {
     pub automations: Option<Vec<Automation>>,
     pub automations_loading: bool,
     pub automation: usize,
+    pub runs: Option<(String, Vec<Run>)>,
+    pub runs_loading: Option<String>,
 }
 
 pub enum Overlay {
@@ -281,6 +285,8 @@ impl App {
                 automations: None,
                 automations_loading: false,
                 automation: 0,
+                runs: None,
+                runs_loading: None,
             },
             tabs: Vec::new(),
             active: None,
@@ -793,6 +799,35 @@ impl App {
         self.task(async move { Msg::Ran(api.run(&id).await) });
     }
 
+    fn toggle_pause(&mut self) {
+        let Some((id, paused)) = self
+            .selected_automation()
+            .map(|automation| (automation.id.clone(), automation.paused))
+        else {
+            return;
+        };
+        let api = self.api.clone();
+        self.say(if paused { "resume…" } else { "pause…" }, false);
+        let answer_id = id.clone();
+        self.task(async move { Msg::Paused(answer_id, api.pause(&id, !paused).await) });
+    }
+
+    fn load_runs(&mut self) {
+        let Some(id) = self
+            .selected_automation()
+            .map(|automation| automation.id.clone())
+        else {
+            return;
+        };
+        if self.home.runs_loading.as_ref() == Some(&id) {
+            return;
+        }
+        self.home.runs_loading = Some(id.clone());
+        let api = self.api.clone();
+        let answer_id = id.clone();
+        self.task(async move { Msg::Runs(answer_id, api.runs(&id).await) });
+    }
+
     fn open_automation(&mut self) {
         let Some((id, prompt)) = self
             .selected_automation()
@@ -995,6 +1030,7 @@ impl App {
                         self.home.automation =
                             self.home.automation.min(list.len().saturating_sub(1));
                         self.home.automations = Some(list);
+                        self.load_runs();
                     }
                     Err(error) => {
                         self.home.automations.get_or_insert_with(Vec::new);
@@ -1023,6 +1059,30 @@ impl App {
                 }
                 Err(error) => self.failed("run", &error),
             },
+            Msg::Paused(id, answer) => match answer {
+                Ok(paused) => {
+                    self.say(if paused { "paused" } else { "resumed" }, false);
+                    if let Some(automation) = self
+                        .home
+                        .automations
+                        .as_mut()
+                        .and_then(|list| list.iter_mut().find(|automation| automation.id == id))
+                    {
+                        automation.paused = paused;
+                    }
+                    self.automations();
+                }
+                Err(error) => self.failed("pause", &error),
+            },
+            Msg::Runs(id, answer) => {
+                if self.home.runs_loading.as_ref() == Some(&id) {
+                    self.home.runs_loading = None;
+                }
+                match answer {
+                    Ok(runs) => self.home.runs = Some((id, runs)),
+                    Err(error) => self.failed("runs", &error),
+                }
+            }
             Msg::SignedIn(token, answer) => match answer {
                 Ok(sessions) => {
                     self.overlay = None;
@@ -1314,7 +1374,11 @@ impl App {
                 self.automations();
             }
             (KeyCode::Char('r'), _) => self.run_now(),
+            (KeyCode::Char('p'), _) => self.toggle_pause(),
             _ => {}
+        }
+        if self.home.automation != before {
+            self.load_runs();
         }
     }
 

@@ -11,8 +11,8 @@ pass() { echo "tidy: ok: $*"; }
 
 cd "$REPO"
 
-deploy/ci/lockfile.sh || fail "Cargo.lock has registry packages nanocode does not lock"
-pass "Cargo.lock registry packages match nanocode's"
+deploy/ci/lockfile.sh || fail "Cargo.lock has registry packages"
+pass "Cargo.lock has no registry packages"
 
 for f in crates/nanocloud/src/*.rs bin/nanocloud-dst/src/*.rs bin/nanocloud-tui/src/*.rs; do
     [ -f "$f" ] || continue
