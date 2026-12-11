@@ -334,10 +334,12 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         limits,
     };
     let pair = (settings.input_bytes() + settings.output_bytes()) as u64;
-    let hands_memory = options.number("hands_memory", 0)?;
+    let hands_memory = hands_share(options, options.number("hands_memory", 0)?)?;
     let memory = memory()?;
     let served = memory.checked_sub(hands_memory).ok_or_else(|| {
-        format!("hands_memory={hands_memory} exceeds the machine's memory {memory}")
+        format!(
+            "the hands' share {hands_memory} of hands_memory exceeds the machine's memory {memory}"
+        )
     })?;
     let connections_max = size("connections_max", files()? / FILE_SHARES)?;
     let forwards_max = size("forwards_max", connections_max as u64)?;
@@ -359,7 +361,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     let buffers_bytes = buffers as u64 * pair;
     if options.text("folds_bytes").is_none() && buffers_bytes >= served {
         return Err(format!(
-            "folds_bytes: the machine's memory {memory} holds no folds beside buffers={buffers} of {pair} bytes and hands_memory={hands_memory}"
+            "folds_bytes: the machine's memory {memory} holds no folds beside buffers={buffers} of {pair} bytes and the hands' share {hands_memory} of hands_memory"
         ));
     }
     let settings = replica::Settings {
@@ -492,6 +494,16 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     })
 }
 
+fn hands_share(options: &Options, memory: u64) -> Result<u64, String> {
+    let percent = options.number("hands_memory_percent", PERCENT)?;
+    if percent == 0 || percent > PERCENT {
+        return Err(format!(
+            "hands_memory_percent={percent} is not a share of hands_memory between 1 and {PERCENT}"
+        ));
+    }
+    Ok(memory / PERCENT * percent + memory % PERCENT * percent / PERCENT)
+}
+
 fn sandboxless(
     options: &Options,
     hands_max: usize,
@@ -506,13 +518,7 @@ fn sandboxless(
     let memory: u64 = memory
         .parse()
         .map_err(|_| format!("hands_memory={memory} is not a number"))?;
-    let percent = options.number("hands_memory_percent", PERCENT)?;
-    if percent == 0 || percent > PERCENT {
-        return Err(format!(
-            "hands_memory_percent={percent} is not a share of hands_memory between 1 and {PERCENT}"
-        ));
-    }
-    let memory = memory / PERCENT * percent + memory % PERCENT * percent / PERCENT;
+    let memory = hands_share(options, memory)?;
     let half = memory / HANDS_MEMORY_HALVES;
     let hand_bytes = options.number("hand_bytes", half / hands_max as u64)?;
     let run_bytes = options.number("run_bytes", half / running as u64)?;
