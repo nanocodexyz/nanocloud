@@ -117,6 +117,8 @@ helm upgrade --install nc charts/nanocloud -n nanocloud --create-namespace      
 helm upgrade --install nc charts/nanocloud -n nanocloud --set hands.mode=kata          # kata VMs
 ```
 
+`api.adminTokenSecret` names a Secret whose `api.adminTokenKey` (default `admin-token`) the API pods read as `admin_token` (`NANOCLOUD_ADMIN_TOKEN`).
+
 `deploy/kind/e2e.sh [sandboxless|kata]` builds both images, installs the chart on kind, checks a run, its replay and file persistence, then runs a hard kill drill and a SIGTERM drill with `nanocloud drive` and fails on any lost, duplicated or mismatched acknowledged write. On kind, kata mode maps the `kata` RuntimeClass to runc unless `REAL_KATA=1`, which installs kata-deploy (`KATA_VERSION`) on the kind node and runs hands as kata VMs under `RUNTIME_CLASS` (default `kata-qemu`); it needs `/dev/kvm` and the `vhost_vsock` module on the host. `CLUSTER`, `TAG`, `PORT` and `OUT` pick the kind cluster, image tag, local port and log prefix; each run talks to its cluster through its own `$OUT/nanocloud-<cluster>-<mode>.kubeconfig` and leaves the current kubectl context alone, so several runs can share one machine.
 
 ## Terminal client

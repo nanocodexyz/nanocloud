@@ -130,6 +130,10 @@ spec:
               value: "$(POD_IP):{{ .Values.api.listenPort }}"
             - name: NANOCLOUD_CHAOS
               value: {{ ternary "1" "0" .Values.api.chaos | quote }}
+            {{- with .Values.api.adminTokenSecret }}
+            - name: NANOCLOUD_ADMIN_TOKEN
+              valueFrom: {secretKeyRef: {name: {{ . }}, key: {{ $.Values.api.adminTokenKey }}}}
+            {{- end }}
             {{- include "nanocloud.dbEnv" . | nindent 12 }}
             - name: NANOCLOUD_MEMORY_LIMIT
               valueFrom: {resourceFieldRef: {containerName: api, resource: limits.memory, divisor: "1"}}
