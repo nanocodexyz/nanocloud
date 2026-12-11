@@ -36,6 +36,8 @@ const ENV_PREFIX: &str = "NANOCLOUD_";
 const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
 const RUN_MS_DEFAULT: u64 = 30_000;
 const FILE_SHARES: u64 = 3;
+const BUFFERS_MEMORY_HALVES: u64 = 2;
+const BUFFER_DIRECTIONS: u64 = 2;
 #[cfg(target_os = "macos")]
 const RLIMIT_NOFILE: i32 = 8;
 #[cfg(not(target_os = "macos"))]
@@ -135,27 +137,6 @@ fn memory() -> Result<u64, String> {
         .and_then(|kib| kib.trim().parse::<u64>().ok())
         .map(|kib| kib * 1024)
         .ok_or_else(|| "the machine's memory: /proc/meminfo has no MemTotal".to_owned())
-}
-
-fn folds_bytes(options: &Options, settings: &replica::Settings) -> Result<usize, String> {
-    let bytes = match options.text("folds_bytes") {
-        Some(_) => options.number("folds_bytes", 0)?,
-        None => {
-            let buffers = (settings.connections_max + settings.forwards_max) as u64
-                * (settings.input_bytes() + settings.output_bytes()) as u64;
-            let hands = options.number("hands_memory", 0)?;
-            memory()?.checked_sub(buffers + hands).ok_or_else(|| {
-                format!(
-                    "folds_bytes: the machine's memory holds no folds beside buffers={buffers} and hands_memory={hands}"
-                )
-            })?
-        }
-    };
-    let bytes = usize::try_from(bytes).map_err(|_| "folds_bytes does not fit".to_owned())?;
-    if bytes == 0 {
-        return Err("folds_bytes must be positive".to_owned());
-    }
-    Ok(bytes)
 }
 
 fn files() -> Result<u64, String> {
@@ -331,8 +312,6 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         scope_rows_max: options.number("scope_rows_max", 65_536)?,
         log_page_rows: size("log_page_rows", 64)?,
     };
-    let connections_max = size("connections_max", files()? / FILE_SHARES)?;
-    let forwards_max = size("forwards_max", connections_max as u64)?;
     let settings = replica::Settings {
         listen: listen.clone(),
         advertise: advertise.clone(),
@@ -349,9 +328,9 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         batch: size("batch", PART_ROWS_MAX)?,
         queue: size("queue", 4_096)?,
         folds_bytes: 0,
-        connections_max,
-        forwards_max,
-        forward_idle: size("forward_idle", forwards_max as u64)?,
+        connections_max: 1,
+        forwards_max: 1,
+        forward_idle: 1,
         members_max: size("members_max", 64)?,
         platform_bytes: if options.number("platform", 0)? == 0 {
             0
@@ -360,8 +339,28 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         },
         limits,
     };
+    let pair = (settings.input_bytes() + settings.output_bytes()) as u64;
+    let hands_memory = options.number("hands_memory", 0)?;
+    let memory = memory()?;
+    let served = memory.checked_sub(hands_memory).ok_or_else(|| {
+        format!("hands_memory={hands_memory} exceeds the machine's memory {memory}")
+    })?;
+    let connections_max = size(
+        "connections_max",
+        (files()? / FILE_SHARES).min(served / BUFFERS_MEMORY_HALVES / (BUFFER_DIRECTIONS * pair)),
+    )?;
+    let forwards_max = size("forwards_max", connections_max as u64)?;
+    let buffers = (connections_max + forwards_max) as u64 * pair;
+    if options.text("folds_bytes").is_none() && buffers >= served {
+        return Err(format!(
+            "folds_bytes: the machine's memory {memory} holds no folds beside buffers={buffers} and hands_memory={hands_memory}"
+        ));
+    }
     let settings = replica::Settings {
-        folds_bytes: folds_bytes(options, &settings)?,
+        folds_bytes: size("folds_bytes", served.saturating_sub(buffers))?,
+        connections_max,
+        forwards_max,
+        forward_idle: size("forward_idle", forwards_max as u64)?,
         ..settings
     };
     if settings.renew_ms + 2 * settings.renew_deadline_ms >= lease_ms {
