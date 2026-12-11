@@ -143,7 +143,7 @@ impl Engine {
                 let mut entry = json!({
                     "id": harness,
                     "available": self.available(harness),
-                    "default_model": models.first().cloned(),
+                    "default_model": backends::default_model(harness, &self.pi_providers),
                     "models": models,
                     "any_model": !backends::strict(harness),
                 });

@@ -1547,12 +1547,7 @@ pub(crate) fn selection(
     }
     let model = match parsed.get("model").and_then(Value::as_str) {
         Some(model) => model.to_owned(),
-        None => backends::catalog(harness, pi_providers)
-            .first()
-            .and_then(|model| model.get("id"))
-            .and_then(Value::as_str)
-            .ok_or(Fault::Bad("model"))?
-            .to_owned(),
+        None => backends::default_model(harness, pi_providers).ok_or(Fault::Bad("model"))?,
     };
     if model.is_empty() || model.len() > ID_BYTES_MAX {
         return Err(Fault::Bad("model"));

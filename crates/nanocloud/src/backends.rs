@@ -191,6 +191,17 @@ pub fn catalog(harness: &str, pi_providers: &[&str]) -> Vec<Value> {
     }
 }
 
+pub fn default_model(harness: &str, pi_providers: &[&str]) -> Option<String> {
+    if strict(harness) {
+        return Some(ModelInfo::of(&HarnessFamily::new(harness).default_model()).id);
+    }
+    catalog(harness, pi_providers)
+        .first()
+        .and_then(|model| model.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 pub fn strict(harness: &str) -> bool {
     matches!(harness, "claude" | "codex")
 }
