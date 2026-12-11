@@ -32,7 +32,6 @@ use crate::{
 const CLIENT_TIMEOUT_MS: u64 = 10_000;
 const DATA_BOUND_MS: u64 = 35_000;
 const FIRST: Node = 2;
-const LANES: usize = 2;
 const RESTART_MS: u64 = 1_000;
 const SHARDS_MAX: u32 = 3;
 const SKEW_MS_MAX: u64 = 1_000;
@@ -417,7 +416,7 @@ fn boot(node: Node) {
             },
             node,
         );
-        let served = replica::serve(stores, settings, hands, Box::new([rt::Handle; LANES])).await;
+        let served = replica::serve(stores, settings, hands).await;
         rt::note(format!("n{node} serve ended: {served:?}"));
         rt::spawn_on(CLIENT, restart_later(node, RESTART_MS));
         rt::exit_current();

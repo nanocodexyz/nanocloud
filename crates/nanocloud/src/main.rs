@@ -166,13 +166,6 @@ pub fn runtime(threads: u64) -> Result<nanocode_executor::Runtime, String> {
         .map_err(|error| format!("runtime: {error}"))
 }
 
-pub fn lanes(threads: u64) -> Result<Vec<nanocode_executor::Runtime>, String> {
-    if threads == 0 {
-        return Err("threads must be at least 1".to_owned());
-    }
-    (0..threads).map(|_| runtime(1)).collect()
-}
-
 fn store(sql: &Arc<PgSql>) -> Arc<SqlParts<PgSql>> {
     Arc::new(SqlParts::new(Arc::clone(sql)).with_notify(false))
 }
@@ -436,10 +429,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             pg(url, size("platform_pool", 4)?)?,
         )),
     };
-    let lanes = lanes(threads)?;
-    let handles: Box<[nanocode_executor::Handle]> =
-        lanes.iter().map(|lane| lane.handle().clone()).collect();
-    lanes[0].block_on(async {
+    runtime(threads)?.block_on(async {
         layout(&leases, false).await?;
         for shard in 0..shards {
             let last = Partition(log.store().span(shard).end - 1);
@@ -498,7 +488,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
             log,
             platform,
         };
-        replica::serve(stores, settings, hands, handles).await
+        replica::serve(stores, settings, hands).await
     })
 }
 

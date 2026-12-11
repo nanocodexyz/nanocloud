@@ -35,7 +35,7 @@ mod sessions;
 mod shards;
 
 pub use db::PgSql;
-pub use rt::{Elapsed, Handle, TcpListener, TcpStream, sleep, spawn, timeout};
+pub use rt::{Elapsed, TcpListener, TcpStream, sleep, spawn, timeout};
 pub use turnlog::{Compaction, Extension, StoredCheckpoint};
 
 pub mod signal {

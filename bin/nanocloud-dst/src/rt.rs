@@ -255,15 +255,6 @@ pub fn spawn<F: Future + 'static>(future: F) {
     spawn_on(current_node(), future);
 }
 
-#[derive(Clone, Copy)]
-pub struct Handle;
-
-impl Handle {
-    pub fn spawn<F: Future + 'static>(self, future: F) {
-        spawn(future);
-    }
-}
-
 pub fn spawn_on<F: Future + 'static>(node: Node, future: F) {
     let (id, incarnation) = world(|world| {
         world.next_task += 1;
