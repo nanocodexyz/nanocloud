@@ -66,6 +66,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["migrate", "parts={{ .Values.parts }}"]
           env: {{- include "nanocloud.dbEnv" . | nindent 12 }}
+          resources: {{- toYaml .Values.api.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -141,6 +142,7 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 6
           securityContext:
             allowPrivilegeEscalation: false

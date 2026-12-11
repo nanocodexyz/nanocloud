@@ -78,6 +78,7 @@ spec:
             exec: {command: ["pg_isready", "-U", {{ .Values.postgres.user | quote }}, "-d", {{ .Values.postgres.database | quote }}]}
             periodSeconds: 10
             failureThreshold: 6
+            timeoutSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
