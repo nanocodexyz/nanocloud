@@ -53,6 +53,38 @@ pub trait Host: Send + Sync + 'static {
     ) -> Boxed<'a, Result<(i64, String), String>>;
 }
 
+pub trait Stop: Send + Sync + 'static {
+    fn stop(&self) -> Boxed<'static, ()>;
+
+    fn leave(&self) -> Boxed<'static, ()>;
+}
+
+pub struct Held<A: Stop>(Option<A>);
+
+impl<A: Stop> Held<A> {
+    pub const fn new(agent: A) -> Self {
+        Self(Some(agent))
+    }
+
+    pub async fn leave(mut self, idle: bool) {
+        if let Some(agent) = self.0.take() {
+            if idle {
+                agent.leave().await;
+            } else {
+                agent.stop().await;
+            }
+        }
+    }
+}
+
+impl<A: Stop> Drop for Held<A> {
+    fn drop(&mut self) {
+        if let Some(agent) = self.0.take() {
+            spawn(agent.stop());
+        }
+    }
+}
+
 pub trait Platform: Send + Sync + 'static {
     fn sql(&self) -> &dyn Sql;
 

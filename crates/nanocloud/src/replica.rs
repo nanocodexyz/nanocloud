@@ -46,6 +46,7 @@ pub struct Settings {
     pub folds_bytes: usize,
     pub connections_max: usize,
     pub forwards_max: usize,
+    pub buffers: usize,
     pub forward_idle: usize,
     pub members_max: usize,
     pub platform_bytes: usize,
@@ -237,6 +238,7 @@ counters!(
     renew_failures,
     renew_retries,
     connections_refused,
+    buffers_refused,
     forwards_refused,
     peers_refused,
     evictions,
@@ -418,7 +420,7 @@ pub async fn serve(
     );
     let parts = settings.parts.get() as usize;
     let buffers = Store::new(
-        settings.connections_max + settings.forwards_max,
+        settings.buffers,
         settings.input_bytes(),
         settings.output_bytes(),
     );
@@ -498,7 +500,15 @@ fn listening(listener: TcpListener, backlog: usize) -> Result<TcpListener, Strin
 async fn connection(shared: Arc<Shared>, conn: Conn) {
     let mut conn = conn;
     let idle = Duration::from_millis(shared.settings.idle_ms);
-    while let Ok(Ok(Some(frame))) = timeout(idle, conn.frame()).await {
+    loop {
+        let frame = match timeout(idle, conn.frame()).await {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                Counters::bump(&shared.counters.buffers_refused);
+                return conn.shed().await;
+            }
+            _ => return,
+        };
         Counters::bump(&shared.counters.requests);
         let (request, out) = conn.split(&frame);
         let status = route(&shared, &request, out).await;
@@ -1006,6 +1016,11 @@ async fn send(
             }
         },
     };
+    if conn.lend().is_err() {
+        Counters::bump(&shared.counters.buffers_refused);
+        peer.put(conn);
+        return Err(Refusal::Busy);
+    }
     let bound = match request.path.ends_with("/run") {
         true => Duration::from_millis(
             shared.settings.lease_ms

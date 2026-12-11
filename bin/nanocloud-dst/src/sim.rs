@@ -1,4 +1,15 @@
-use std::{cell::RefCell, num::NonZeroU32, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell,
+    num::NonZeroU32,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use nanocode_sync::mpsc;
 
 use nanocode_partitions::Partition;
 use turnlog::parted::{ModelParts, PartStore, PartedLog};
@@ -29,6 +40,7 @@ const SESSIONS_PER_PART: u32 = 2;
 const DRIVERS_MAX: usize = 3;
 const DRIVE_TICKS: (u64, u64) = (5, 40);
 const DRIVE_GAP_MS: (u64, u64) = (50, 500);
+const FENCED_DRIVES_MAX: u64 = 3;
 
 struct Mock {
     sql: Arc<PgSql>,
@@ -67,16 +79,40 @@ impl Platform for Mock {
     ) -> Boxed<'static, Result<(), String>> {
         Box::pin(async move {
             let ticks = rt::range(DRIVE_TICKS.0, DRIVE_TICKS.1);
-            for tick in 0..=ticks {
+            let head =
+                world::state(|state| state.driven.get(&claimed.id).map(|driven| driven.gate))
+                    .ok_or_else(|| format!("session {} is not modelled", claimed.id))?;
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (wrote, mut writes) = mpsc::unbounded_channel();
+            rt::spawn(turn(
+                claimed.id.clone(),
+                head,
+                Arc::clone(&stopped),
+                ticks,
+                wrote,
+            ));
+            let held = sessions::Held::new(Agent { stopped });
+            let mut tick = 0;
+            let ended = loop {
+                let Some(written) = writes.recv().await else {
+                    break Ok(false);
+                };
+                if !written {
+                    fenced(&claimed.id);
+                    break Err("durability state owner was fenced".to_owned());
+                }
+                unfenced(&claimed.id);
                 let kind = if tick == ticks { "idle" } else { "tick" };
                 match sessions::event(&*self.sql, &claimed, 1, kind, "{}").await {
+                    Ok(Some(_)) if tick == ticks => break Ok(true),
                     Ok(Some(_)) => {}
-                    Ok(None) => return Ok(()),
-                    Err(error) => return Err(error.to_string()),
+                    Ok(None) => break Ok(false),
+                    Err(error) => break Err(error.to_string()),
                 }
-                rt::sleep_ms(rt::range(DRIVE_GAP_MS.0, DRIVE_GAP_MS.1)).await;
-            }
-            Ok(())
+                tick += 1;
+            };
+            held.leave(matches!(ended, Ok(true))).await;
+            ended.map(drop)
         })
     }
 
@@ -85,8 +121,78 @@ impl Platform for Mock {
     }
 }
 
+struct Agent {
+    stopped: Arc<AtomicBool>,
+}
+
+impl sessions::Stop for Agent {
+    fn stop(&self) -> Boxed<'static, ()> {
+        let stopped = Arc::clone(&self.stopped);
+        Box::pin(async move { stopped.store(true, Ordering::Release) })
+    }
+
+    fn leave(&self) -> Boxed<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+async fn turn(
+    id: String,
+    head: u64,
+    stopped: Arc<AtomicBool>,
+    ticks: u64,
+    wrote: mpsc::UnboundedSender<bool>,
+) {
+    let mut seen = head;
+    for _ in 0..=ticks {
+        rt::sleep_ms(rt::range(DRIVE_GAP_MS.0, DRIVE_GAP_MS.1)).await;
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let written = world::state(|state| {
+            let driven = state.driven.get_mut(&id).expect("a modelled session");
+            if driven.gate != seen {
+                return None;
+            }
+            driven.gate += 1;
+            Some(driven.gate)
+        });
+        let _ = wrote.send(written.is_some());
+        let Some(gate) = written else {
+            return;
+        };
+        seen = gate;
+    }
+}
+
+fn fenced(id: &str) {
+    let node = rt::current_node();
+    let count = world::state(|state| {
+        let driven = state.driven.get_mut(id).expect("a modelled session");
+        driven.fenced = match driven.fenced {
+            Some((on, count)) if on == node => Some((node, count + 1)),
+            _ => Some((node, 1)),
+        };
+        driven.fenced.map_or(0, |(_, count)| count)
+    });
+    if count > FENCED_DRIVES_MAX {
+        world::violation(format!(
+            "session {id} was fenced on n{node} {count} drives in a row: a replica that lost it keeps its agent writing"
+        ));
+    }
+}
+
+fn unfenced(id: &str) {
+    world::state(|state| {
+        state.driven.get_mut(id).expect("a modelled session").fenced = None;
+    });
+}
+
 const FOLDS_BYTES_MIN: u64 = 1;
 const FOLDS_BYTES_MAX: u64 = 1_024;
+const CONNECTIONS_MAX: usize = 24;
+const FORWARDS_MAX: usize = 8;
+const FORWARD_PAIRS: u64 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -102,6 +208,7 @@ pub struct Config {
     pub page: usize,
     pub skews_ms: Vec<u64>,
     pub folds_bytes: usize,
+    pub buffers: usize,
 }
 
 impl Config {
@@ -135,6 +242,7 @@ impl Config {
                 })
                 .collect(),
             folds_bytes: rng.range(FOLDS_BYTES_MIN, FOLDS_BYTES_MAX) as usize,
+            buffers: rng.range(FORWARD_PAIRS, (CONNECTIONS_MAX + FORWARDS_MAX) as u64) as usize,
         }
     }
 
@@ -233,8 +341,9 @@ fn settings(config: &Config, node: Node) -> replica::Settings {
         batch: 64,
         queue: 256,
         folds_bytes: config.folds_bytes,
-        connections_max: 24,
-        forwards_max: 8,
+        connections_max: CONNECTIONS_MAX,
+        forwards_max: FORWARDS_MAX,
+        buffers: config.buffers,
         forward_idle: 4,
         members_max: 16,
         platform_bytes: 0,
@@ -670,6 +779,8 @@ pub fn simulate(seed: u64, tracing: bool) -> Outcome {
                     holder: None,
                     events: 0,
                     since_ms: 0,
+                    gate: 0,
+                    fenced: None,
                 },
             );
         }

@@ -45,6 +45,8 @@ pub struct Driven {
     pub holder: Option<Node>,
     pub events: u64,
     pub since_ms: u64,
+    pub gate: u64,
+    pub fenced: Option<(Node, u64)>,
 }
 
 #[derive(Default)]

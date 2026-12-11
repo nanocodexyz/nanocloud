@@ -228,7 +228,8 @@ fn planned(options: &Options) -> Result<Plan, String> {
         Some(other) => return Err(format!("route={other}: expected any or owner")),
     };
     let concurrency = options.number("concurrency", 20)?.max(1);
-    let idle_max = usize::try_from(concurrency).map_err(|_| "concurrency does not fit".to_owned())?;
+    let idle_max =
+        usize::try_from(concurrency).map_err(|_| "concurrency does not fit".to_owned())?;
     Ok(Plan {
         idle: replicas.iter().map(|_| Shelf::new(idle_max)).collect(),
         replicas,

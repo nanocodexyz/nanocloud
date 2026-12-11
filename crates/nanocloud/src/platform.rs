@@ -28,7 +28,6 @@ use nanocode_backend_codex::{
 use nanocode_durability_core::{
     KnownSummary, Sql, SqlStatement, StateStore, StateSummary, StoreError,
 };
-use nanocode_executor::spawn;
 use nanocode_gates::GateStateStore;
 use nanocode_store_sql::PgSql;
 use nanocode_sync::Atom;
@@ -161,30 +160,31 @@ impl Drop for Routed {
     }
 }
 
-struct Leaving(Option<Agent>);
+struct Live(Agent);
 
-impl Leaving {
-    async fn leave(mut self) {
-        if let Some(agent) = self.0.take() {
-            disconnect(agent).await;
-        }
+impl sessions::Stop for Live {
+    fn stop(&self) -> Boxed<'static, ()> {
+        let agent = self.0.clone();
+        Box::pin(async move {
+            if let Err(error) = agent.shutdown().await {
+                eprintln!(
+                    "nanocloud: session {} shutdown: {error}",
+                    agent.session_id()
+                );
+            }
+        })
     }
-}
 
-impl Drop for Leaving {
-    fn drop(&mut self) {
-        if let Some(agent) = self.0.take() {
-            spawn(disconnect(agent));
-        }
-    }
-}
-
-async fn disconnect(agent: Agent) {
-    if let Err(error) = agent.disconnect().await {
-        eprintln!(
-            "nanocloud: session {} disconnect: {error}",
-            agent.session_id()
-        );
+    fn leave(&self) -> Boxed<'static, ()> {
+        let agent = self.0.clone();
+        Box::pin(async move {
+            if let Err(error) = agent.disconnect().await {
+                eprintln!(
+                    "nanocloud: session {} disconnect: {error}",
+                    agent.session_id()
+                );
+            }
+        })
     }
 }
 
@@ -831,20 +831,20 @@ impl Engine {
             }
             Err(error) => return Err(format!("open session: {error}")),
         };
-        let leaving = Leaving(Some(agent.clone()));
+        let held = sessions::Held::new(Live(agent.clone()));
         let served = self.serve(&claimed, &agent, resumed).await;
-        leaving.leave().await;
-        served
+        held.leave(matches!(served, Ok(true))).await;
+        served.map(drop)
     }
 
-    async fn serve(&self, claimed: &Claimed, agent: &Agent, resumed: bool) -> Result<(), String> {
+    async fn serve(&self, claimed: &Claimed, agent: &Agent, resumed: bool) -> Result<bool, String> {
         let claimed = claimed.clone();
         if !self.save_summary(&claimed).await? {
-            return Ok(());
+            return Ok(false);
         }
         let opened = json!({ "epoch": claimed.epoch, "part": claimed.part, "lease": claimed.lease, "node": self.me, "resumed": resumed });
         if !self.emit(&claimed, 0, "session.opened", &opened).await? {
-            return Ok(());
+            return Ok(false);
         }
         let mut idle = Instant::now();
         loop {
@@ -863,8 +863,7 @@ impl Engine {
                         .await
                         .map_err(|error| format!("flush: {error}"))?;
                     let closed = json!({ "epoch": claimed.epoch });
-                    self.emit(&claimed, 0, "session.idle", &closed).await?;
-                    return Ok(());
+                    return self.emit(&claimed, 0, "session.idle", &closed).await;
                 }
                 sessions::wait(self.settings.tick_ms).await;
                 continue;
@@ -880,7 +879,7 @@ impl Engine {
                     .await?
                     || !self.settle(&claimed, turn, "cancelled", "").await?
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 continue;
             }
@@ -899,7 +898,7 @@ impl Engine {
                 .await?
                 || !self.settle(&claimed, turn, "started", "").await?
             {
-                return Ok(());
+                return Ok(false);
             }
             let request = PromptRequest::new(prompt).request_id(format!("{}-{turn}", claimed.id));
             let ended = match agent.prompt(request).await {
@@ -907,7 +906,7 @@ impl Engine {
                 Err(error) => Err(error),
             };
             let ended = match ended {
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(false),
                 Ok(Some(message)) => Ok(message),
                 Err(error) if reopens(&error) => {
                     return Err(format!("turn {turn} reopens the session: {error}"));
@@ -927,7 +926,7 @@ impl Engine {
                 || !self.settle(&claimed, turn, state, &error).await?
                 || !self.save_summary(&claimed).await?
             {
-                return Ok(());
+                return Ok(false);
             }
             idle = Instant::now();
         }

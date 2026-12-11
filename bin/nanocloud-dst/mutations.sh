@@ -28,6 +28,7 @@ mutations=(
     "session-unfenced@$sessions@s/ AND epoch = CAST\(..::text AS BIGINT\) RETURNING events/ RETURNING events/@0..500"
     "driver-never-settles@$sessions@s/                    _ => false,/                    _ => true,/@0..500"
     "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@93300..93400"
+    "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@0..100"
     "shard-load-misrouted@$shards@s/self\.of\(part\)\.load\(part, scope\)/self.shards[0].load(part, scope)/@0..300"
 )
 caught=0

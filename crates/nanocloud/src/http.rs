@@ -332,6 +332,22 @@ impl Drop for Conn {
     }
 }
 
+async fn unavailable(stream: &mut TcpStream, body: &[u8]) {
+    let mut length = [0; DIGITS_U64];
+    let length = digits(body.len() as u64, &mut length);
+    let mut head = [0u8; RESPONSE_HEAD_BYTES_MAX];
+    let parts: [&[u8]; 4] = [b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: ", length, HEAD_END, body];
+    let mut at = 0;
+    for part in parts {
+        if at + part.len() > head.len() {
+            return;
+        }
+        head[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    drop(stream.write_all(&head[..at]).await);
+}
+
 fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
@@ -390,7 +406,7 @@ impl Conn {
         Self::new(TcpStream::connect(address).await?, pool)
     }
 
-    fn lend(&mut self) -> io::Result<()> {
+    pub fn lend(&mut self) -> io::Result<()> {
         if !self.input.is_empty() {
             return Ok(());
         }
@@ -398,7 +414,7 @@ impl Conn {
             .pool
             .store
             .lend()
-            .ok_or_else(|| exhausted("connection buffers"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::ResourceBusy, "connection buffers"))?;
         self.input = buffers.input;
         self.output = Out::new(buffers.output);
         Ok(())
@@ -443,20 +459,11 @@ impl Conn {
 
     pub async fn refuse(stream: TcpStream) {
         let mut stream = stream;
-        let body = b"{\"error\":\"connections_full\"}";
-        let mut length = [0; DIGITS_U64];
-        let length = digits(body.len() as u64, &mut length);
-        let mut head = [0u8; RESPONSE_HEAD_BYTES_MAX];
-        let parts: [&[u8]; 4] = [b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: ", length, HEAD_END, body];
-        let mut at = 0;
-        for part in parts {
-            if at + part.len() > head.len() {
-                return;
-            }
-            head[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        }
-        drop(stream.write_all(&head[..at]).await);
+        unavailable(&mut stream, b"{\"error\":\"connections_full\"}").await;
+    }
+
+    pub async fn shed(mut self) {
+        unavailable(&mut self.stream, b"{\"error\":\"buffers_full\"}").await;
     }
 
     fn compact(&mut self) {

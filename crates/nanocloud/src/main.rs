@@ -17,7 +17,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore, Store};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= platform=0|1 platform_pool= credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -37,7 +37,7 @@ const HAND_LISTEN_DEFAULT: &str = "0.0.0.0:8090";
 const RUN_MS_DEFAULT: u64 = 30_000;
 const FILE_SHARES: u64 = 3;
 const BUFFERS_MEMORY_HALVES: u64 = 2;
-const BUFFER_DIRECTIONS: u64 = 2;
+const FORWARD_PAIRS: usize = 2;
 #[cfg(target_os = "macos")]
 const RLIMIT_NOFILE: i32 = 8;
 #[cfg(not(target_os = "macos"))]
@@ -330,6 +330,7 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         folds_bytes: 0,
         connections_max: 1,
         forwards_max: 1,
+        buffers: 1,
         forward_idle: 1,
         members_max: size("members_max", 64)?,
         platform_bytes: if options.number("platform", 0)? == 0 {
@@ -345,22 +346,35 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
     let served = memory.checked_sub(hands_memory).ok_or_else(|| {
         format!("hands_memory={hands_memory} exceeds the machine's memory {memory}")
     })?;
-    let connections_max = size(
-        "connections_max",
-        (files()? / FILE_SHARES).min(served / BUFFERS_MEMORY_HALVES / (BUFFER_DIRECTIONS * pair)),
-    )?;
+    let connections_max = size("connections_max", files()? / FILE_SHARES)?;
     let forwards_max = size("forwards_max", connections_max as u64)?;
-    let buffers = (connections_max + forwards_max) as u64 * pair;
-    if options.text("folds_bytes").is_none() && buffers >= served {
+    let connections = (connections_max + forwards_max) as u64;
+    let buffers = size(
+        "buffers",
+        connections.min(served / BUFFERS_MEMORY_HALVES / pair),
+    )?;
+    if buffers < FORWARD_PAIRS {
         return Err(format!(
-            "folds_bytes: the machine's memory {memory} holds no folds beside buffers={buffers} and hands_memory={hands_memory}"
+            "buffers={buffers}: a forwarded request holds an inbound and an outbound buffer pair at once, so buffers must be at least {FORWARD_PAIRS}"
+        ));
+    }
+    if buffers as u64 > connections {
+        return Err(format!(
+            "buffers={buffers} exceeds connections_max + forwards_max = {connections}, the most buffer pairs ever lent at once"
+        ));
+    }
+    let buffers_bytes = buffers as u64 * pair;
+    if options.text("folds_bytes").is_none() && buffers_bytes >= served {
+        return Err(format!(
+            "folds_bytes: the machine's memory {memory} holds no folds beside buffers={buffers} of {pair} bytes and hands_memory={hands_memory}"
         ));
     }
     let settings = replica::Settings {
-        folds_bytes: size("folds_bytes", served.saturating_sub(buffers))?,
+        folds_bytes: size("folds_bytes", served.saturating_sub(buffers_bytes))?,
         connections_max,
         forwards_max,
-        forward_idle: size("forward_idle", forwards_max as u64)?,
+        buffers,
+        forward_idle: size("forward_idle", forwards_max.min(buffers) as u64)?,
         ..settings
     };
     if settings.renew_ms + 2 * settings.renew_deadline_ms >= lease_ms {
@@ -373,11 +387,13 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
         return Err("scope_rows_max and idle_ms must be positive".to_owned());
     }
     eprintln!(
-        "nanocloud buffers input_bytes={} output_bytes={} connections_max={} forwards_max={} lent while a request is read, routed and answered",
+        "nanocloud buffers={} of input_bytes={} output_bytes={} lent while a request is read, routed and answered, connections_max={} forwards_max={} folds_bytes={}",
+        settings.buffers,
         settings.input_bytes(),
         settings.output_bytes(),
         settings.connections_max,
         settings.forwards_max,
+        settings.folds_bytes,
     );
     let threads = options.number("threads", cpus()?)?;
     let hands = hands_settings(options, &settings, &size)?;
