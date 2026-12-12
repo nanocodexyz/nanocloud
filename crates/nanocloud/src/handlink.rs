@@ -147,8 +147,11 @@ pub fn hand_id(owner: &str, name: &str) -> String {
     )
 }
 
+pub const HOSTED: &str = "hosted";
+
 pub fn name_valid(name: &str) -> bool {
     !name.is_empty()
+        && name != HOSTED
         && name.len() <= NAME_BYTES_MAX
         && name.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
@@ -920,7 +923,7 @@ impl ForegroundExecutor for ScopeHost {
 pub async fn connect(url: &str, key: &str, name: &str, directory: PathBuf) -> Result<(), String> {
     if !name_valid(name) {
         return Err(format!(
-            "name={name} must be 1..={NAME_BYTES_MAX} lowercase letters, digits, '.', '_' or '-'"
+            "name={name} must be 1..={NAME_BYTES_MAX} lowercase letters, digits, '.', '_' or '-', other than {HOSTED}"
         ));
     }
     std::fs::create_dir_all(&directory)

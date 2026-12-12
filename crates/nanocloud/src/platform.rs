@@ -1115,7 +1115,7 @@ impl Engine {
                 self.remove(id, out).await
             }
             (Method::Post, ["sessions", id, "prompt" | "turns"]) => {
-                self.turn(id, request, out, sink).await
+                self.turn(host, id, request, out, sink).await
             }
             (Method::Get, ["sessions", id, "turns"]) => self.turns(id, query, out).await,
             (Method::Get, ["sessions", id, "turns", turn]) => self.one_turn(id, turn, out).await,

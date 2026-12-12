@@ -33,6 +33,8 @@ macro_rules! turn_columns {
         "SELECT CAST(turn AS TEXT), coalesce(request_id, ''), origin, state, CASE WHEN cancel THEN '1' ELSE '0' END, prompt, CAST(created_ms AS TEXT), coalesce(CAST(started_ms AS TEXT), ''), coalesce(CAST(ended_ms AS TEXT), ''), coalesce(final_message, ''), coalesce(error, ''), coalesce(usage, '') FROM nanocloud_session_input"
     };
 }
+const SESSION_HAND: &str = "SELECT scope, coalesce(hand, '') FROM nanocloud_session WHERE id = $1::text AND deleted_ms IS NULL";
+const HAND_SWITCH: &str = "UPDATE nanocloud_session SET hand = NULLIF($2::text, ''), part = CAST($3::text AS INTEGER), epoch = epoch + 1 WHERE id = $1::text AND deleted_ms IS NULL AND coalesce(hand, '') = $4::text AND NOT EXISTS (SELECT 1 FROM nanocloud_session_input i WHERE i.session = $1::text AND i.state IN ('queued', 'started')) RETURNING id";
 const TURNS: &str = concat!(
     turn_columns!(),
     " WHERE session = $1::text AND turn > CAST($2::text AS BIGINT) ORDER BY nanocloud_session_input.turn LIMIT CAST($3::text AS BIGINT)"
@@ -221,13 +223,8 @@ impl Engine {
         let prompt = text_field(&body, "prompt")?;
         let key = request_id(request.idempotency)?;
         let hand = match text_field(&body, "hand")? {
-            "" => String::new(),
-            named => self
-                .links()
-                .resolve(request.authorization, named)
-                .await
-                .map_err(|_| Fault::Store)?
-                .ok_or(Fault::Bad("hand"))?,
+            "" | crate::handlink::HOSTED => String::new(),
+            named => self.hand_named(request.authorization, named).await?,
         };
         let (id, created) = self
             .insert_session(
@@ -379,8 +376,56 @@ impl Engine {
         )
     }
 
+    async fn hand_named(&self, authorization: &str, named: &str) -> Result<String, Fault> {
+        self.links()
+            .resolve(authorization, named)
+            .await
+            .map_err(|_| Fault::Store)?
+            .ok_or(Fault::Bad("hand"))
+    }
+
+    async fn switch_hand(
+        &self,
+        host: &dyn Host,
+        id: &str,
+        hand: &str,
+        prompt: &str,
+    ) -> Result<String, Fault> {
+        let rows = self
+            .query("nanocloud_session_hand", SESSION_HAND, &[id])
+            .await?;
+        let row = rows.first().ok_or(Fault::Missing)?;
+        let (scope, current) = (cell(row, 0)?, cell(row, 1)?);
+        if current == hand {
+            return Ok(prompt.to_owned());
+        }
+        let part = if hand.is_empty() {
+            host.partition(scope)
+        } else {
+            host.partition(&crate::handlink::native_scope(hand))
+        }
+        .to_string();
+        let switched = self
+            .query(
+                "nanocloud_session_hand_switch",
+                HAND_SWITCH,
+                &[id, hand, &part, current],
+            )
+            .await?;
+        if switched.is_empty() {
+            return Err(Fault::Conflict("session_busy"));
+        }
+        let note = self.links().note(hand).await.map_err(|_| Fault::Store)?;
+        Ok(format!(
+            "This session now runs on another hand. {note}
+
+{prompt}"
+        ))
+    }
+
     pub(crate) async fn turn(
         &self,
+        host: &dyn Host,
         id: &str,
         request: &Request<'_>,
         out: &mut Out,
@@ -396,7 +441,15 @@ impl Engine {
             "" => request_id(request.idempotency)?,
             key => request_id(key)?,
         };
-        let (turn, created, after) = self.create_turn(id, prompt, key).await?;
+        let prompt = match text_field(&body, "hand")? {
+            "" => prompt.to_owned(),
+            crate::handlink::HOSTED => self.switch_hand(host, id, "", prompt).await?,
+            named => {
+                let hand = self.hand_named(request.authorization, named).await?;
+                self.switch_hand(host, id, &hand, prompt).await?
+            }
+        };
+        let (turn, created, after) = self.create_turn(id, &prompt, key).await?;
         let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
         if streams(request, query) {
             return self.stream(id, after, Some(turn), out, sink).await;
