@@ -53,7 +53,22 @@ pub trait Host: Send + Sync + 'static {
         lease: u64,
         script: &'a str,
         budget: usize,
-    ) -> Boxed<'a, Result<(i64, String), String>>;
+    ) -> Boxed<'a, Result<(i64, String), RunError>>;
+}
+
+#[derive(Debug)]
+pub enum RunError {
+    NotRun(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRun(reason) => write!(formatter, "{reason}; the script was not run"),
+            Self::Unknown(reason) => write!(formatter, "{reason}; its outcome is unknown"),
+        }
+    }
 }
 
 pub trait Stop: Send + Sync + 'static {

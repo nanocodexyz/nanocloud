@@ -15,6 +15,17 @@ const TITLE_CHARS: usize = 80;
 const PATCH_START: &str = "*** Begin Patch";
 const PATCH_END: &str = "*** End Patch";
 
+#[derive(Clone, Debug)]
+pub struct Hand {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub os: String,
+    pub directory: String,
+    pub online: bool,
+    pub seen_ms: i64,
+}
+
 pub fn transcript() -> Transcript {
     Transcript::new(TranscriptPolicy {
         collapsed_preview_lines: TOOL_PREVIEW_LINES,

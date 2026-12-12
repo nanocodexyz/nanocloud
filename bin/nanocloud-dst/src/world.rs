@@ -28,6 +28,15 @@ pub struct Write {
     pub landed_us: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct HandCall {
+    pub node: Node,
+    pub scope: String,
+    pub script: String,
+    pub not_run: bool,
+    pub at_us: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Lease {
     pub node: Node,
@@ -82,6 +91,8 @@ pub struct State {
     pub lease_ms: u64,
     pub fences: BTreeMap<String, u64>,
     pub writes: Vec<Write>,
+    pub hand_calls: Vec<HandCall>,
+    pub calls_issued: u64,
     pub driven: BTreeMap<String, Driven>,
     pub violations: Vec<String>,
 }
@@ -175,6 +186,30 @@ pub fn land(index: usize) -> bool {
         write.scope, write.script, write.node, write.epoch
     ));
     landed
+}
+
+pub fn call_script() -> String {
+    let count = state(|state| {
+        state.calls_issued += 1;
+        state.calls_issued
+    });
+    format!("call-{count}")
+}
+
+pub fn answered(node: Node, scope: &str, script: &str, not_run: bool) {
+    let at_us = rt::now_us();
+    rt::note(format!(
+        "n{node} hand call {scope} {script} answered not_run={not_run}"
+    ));
+    state(|state| {
+        state.hand_calls.push(HandCall {
+            node,
+            scope: scope.to_owned(),
+            script: script.to_owned(),
+            not_run,
+            at_us,
+        });
+    });
 }
 
 pub fn held(node: Node, part: u32, epoch: u64) {

@@ -143,7 +143,7 @@ for await (const text of result.textStream) process.stdout.write(text);
 
 ## Hands
 
-A session's tools run on a hand. The agent gets its harness's own tools (Claude: `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` and the rest of Claude Code's set; Codex: Code Mode cells calling the same tools), and nanocode's remote Code Mode carries each call to the hand and its answer back. There are two kinds:
+A session's tools run on a hand. The agent gets its harness's own tools (Claude: Claude Code's `Bash`, `Read`, `Write`, `Edit` and `TaskStop`, called directly or from Code Mode cells, with `Bash` covering file search; Codex: Code Mode cells calling the same tools), and nanocode's remote Code Mode carries each call to the hand and its answer back. There are two kinds:
 
 - **hosted** (the default): the scope's own sandbox in the cluster (`hands=sandboxless` or a kata pod), whose `/work` persists across the scope's sessions and is the workspace the Files routes below read. It starts with the scope's first session on the replica holding the scope and stops when its last session there lets go.
 - **native**: a machine of yours. One command on it dials out to nanocloud over a WebSocket (no inbound port), registers under the API key's owner, reconnects by itself after a drop, and serves the tools in the directory you pick:

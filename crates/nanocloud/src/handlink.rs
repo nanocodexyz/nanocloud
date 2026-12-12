@@ -799,7 +799,10 @@ impl ScopeHost {
             .host
             .leased(self.host.partition(&self.scope))
             .ok_or(NO_SCOPE)?;
-        self.host.run(&self.scope, lease, script, budget).await
+        self.host
+            .run(&self.scope, lease, script, budget)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn file(

@@ -9,24 +9,31 @@ use nanocode_tui::ui::text::{Line, Span};
 use nanocode_tui::unicode::char_width;
 
 use crate::api::Automation;
-use crate::app::{App, BACKENDS, Link, Load, Mode, Overlay, Pane, Row, SECTIONS, Tab, now_ms};
+use crate::app::{
+    App, BACKENDS, Home, Link, Load, Mode, Overlay, Pane, Row, SECTIONS, Tab, now_ms,
+};
 use crate::model::{needs_you, running, title_of};
 
 const TAB_TITLE_WIDTH: usize = 24;
 const COMPOSER_SHARE: u16 = 3;
 const PREVIEW_SHARE: u16 = 2;
-const HELP: [(&str, &str); 21] = [
+const HELP: [(&str, &str); 23] = [
     ("Home", ""),
     ("j k  ctrl+d ctrl+u  gg G", "move"),
     ("] [", "next or previous section"),
     ("enter o", "open the session in a tab"),
     ("n", "new session (tab picks claude or codex)"),
+    ("h", "list hands and whether they are online"),
+    (
+        "shift+tab",
+        "in a new session, pick the hand (hosted or an online one)",
+    ),
     ("p", "preview beside the list"),
     ("v", "review the session's file edits"),
     ("/", "filter by title"),
     (
         "tab",
-        "sessions or automations (enter opens its session, r runs it now, p pauses or resumes)",
+        "sessions, automations or hands (enter opens its session, r runs it now, p pauses or resumes)",
     ),
     ("ctrl+r", "reload"),
     (
@@ -148,6 +155,7 @@ pub fn draw(app: &mut App, canvas: &mut Canvas<'_>) {
         None => match app.home.pane {
             Pane::Sessions => sessions(app, &mut paint, body),
             Pane::Automations => automations(app, &mut paint, body),
+            Pane::Hands => hands(app, &mut paint, body),
         },
         Some(index) => cursor = thread(app, index, &mut paint, body),
     }
@@ -239,9 +247,10 @@ fn pane_title(app: &App, paint: &mut Paint<'_, '_>, area: Rect) {
         .fg(app.theme.accent())
         .add_modifier(Modifier::BOLD);
     let off = Style::new().fg(app.theme.muted());
-    let (sessions, automations) = match app.home.pane {
-        Pane::Sessions => (on, off),
-        Pane::Automations => (off, on),
+    let (sessions, automations, hands) = match app.home.pane {
+        Pane::Sessions => (on, off, off),
+        Pane::Automations => (off, on, off),
+        Pane::Hands => (off, off, on),
     };
     let mut x = paint.text(area.x + 1, area.y, "Sessions", area.width, sessions);
     x = paint.text(x, area.y, "   ", area.right().saturating_sub(x), off);
@@ -252,6 +261,8 @@ fn pane_title(app: &App, paint: &mut Paint<'_, '_>, area: Rect) {
         area.right().saturating_sub(x),
         automations,
     );
+    x = paint.text(x, area.y, "   ", area.right().saturating_sub(x), off);
+    x = paint.text(x, area.y, "Hands", area.right().saturating_sub(x), hands);
     if let Some(filter) = &app.home.filter
         && app.home.pane == Pane::Sessions
     {
@@ -348,11 +359,20 @@ fn sessions(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
                 } else {
                     list.x + 3
                 };
-                let meta = [session.backend.as_str(), session.model.as_str()]
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                let hand = session
+                    .hand
+                    .as_deref()
+                    .map(|id| hand_name(&app.home, id))
+                    .unwrap_or_default();
+                let meta = [
+                    session.backend.as_str(),
+                    session.model.as_str(),
+                    hand.as_str(),
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
                 let meta = format!("{meta}  {:>3}", age(session.created_ms));
                 let meta_width = u16::try_from(width(&meta)).unwrap_or(0);
                 let title_room = list.right().saturating_sub(x + 2 + meta_width + 2);
@@ -420,6 +440,78 @@ fn preview(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
                 Style::new().fg(theme.muted()),
             );
         }
+    }
+}
+
+fn hand_name(home: &Home, id: &str) -> String {
+    home.hands
+        .iter()
+        .flatten()
+        .find(|hand| hand.id == id)
+        .map_or_else(
+            || crate::app::short(id).to_owned(),
+            |hand| hand.name.clone(),
+        )
+}
+
+fn hands(app: &mut App, paint: &mut Paint<'_, '_>, area: Rect) {
+    pane_title(app, paint, Rect::new(area.x, area.y, area.width, 1));
+    let muted = Style::new().fg(app.theme.muted());
+    let list = Rect::new(
+        area.x,
+        area.y + 2,
+        area.width,
+        area.height.saturating_sub(2),
+    );
+    let Some(items) = &app.home.hands else {
+        paint.text(list.x + 1, list.y, "loading hands…", list.width, muted);
+        return;
+    };
+    if items.is_empty() {
+        paint.text(list.x + 1, list.y, "no hands", list.width, muted);
+        return;
+    }
+    let height = usize::from(list.height);
+    let first = (app.home.hand + 1).saturating_sub(height);
+    for (offset, hand) in items.iter().enumerate().skip(first).take(height) {
+        let y = list.y + u16::try_from(offset - first).unwrap_or(0);
+        let selected = offset == app.home.hand;
+        if selected {
+            paint.text(list.x, y, "▌", 1, Style::new().fg(app.theme.accent()));
+        }
+        let dot = if hand.online {
+            Style::new().fg(Color::Green)
+        } else {
+            muted
+        };
+        paint.text(list.x + 2, y, "●", 1, dot);
+        let name = if selected {
+            Style::new()
+                .fg(app.theme.text())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(app.theme.text())
+        };
+        let x = paint.text(list.x + 4, y, &clip(&hand.name, 20), 20, name);
+        let state = if hand.online {
+            "online".to_owned()
+        } else {
+            format!("offline {}", age(hand.seen_ms))
+                .trim_end()
+                .to_owned()
+        };
+        let meta = [
+            hand.kind.as_str(),
+            hand.os.as_str(),
+            state.as_str(),
+            hand.directory.as_str(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let room = list.right().saturating_sub(x + 3);
+        paint.text(x + 2, y, &clip(&meta, usize::from(room)), room, muted);
     }
 }
 
@@ -699,6 +791,12 @@ fn thread(app: &mut App, index: usize, paint: &mut Paint<'_, '_>, area: Rect) ->
                         .collect::<Vec<_>>()
                         .join(" ")
                 ),
+                format!(
+                    "hand: {}   (shift+tab cycles hosted and online hands)",
+                    tab.hand
+                        .as_deref()
+                        .map_or_else(|| "hosted".to_owned(), |id| hand_name(&app.home, id))
+                ),
                 "Type the task below; enter starts the session.".to_owned(),
             ];
             for (offset, line) in lines.iter().enumerate() {
@@ -794,11 +892,26 @@ fn thread(app: &mut App, index: usize, paint: &mut Paint<'_, '_>, area: Rect) ->
         Mode::Insert => "INSERT",
         Mode::View => "VIEW",
     };
-    let right = [backend, tab.session.model.as_str(), tab.state(), mode]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let hand = if draft {
+        tab.hand.as_deref().map(|id| hand_name(&app.home, id))
+    } else {
+        tab.session
+            .hand
+            .as_deref()
+            .map(|id| hand_name(&app.home, id))
+    }
+    .unwrap_or_default();
+    let right = [
+        backend,
+        tab.session.model.as_str(),
+        hand.as_str(),
+        tab.state(),
+        mode,
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     let right_width = u16::try_from(width(&right)).unwrap_or(0);
     let right_x = status.right().saturating_sub(right_width + 1);
     if right_x > x + 2 {
@@ -848,6 +961,9 @@ fn hints(app: &App, paint: &mut Paint<'_, '_>, area: Rect) {
     }
     let text = match app.tab() {
         None if app.home.filtering => "type to filter · enter keeps it · esc clears",
+        None if app.home.pane == Pane::Hands => {
+            "j/k move · ctrl+r reload · tab sessions · h back · n new · ? help"
+        }
         None if app.home.pane == Pane::Automations => {
             "j/k move · enter opens its session · r run now · p pause · ctrl+r reload · tab sessions · ? help"
         }

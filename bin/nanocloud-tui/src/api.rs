@@ -6,6 +6,8 @@ use std::time::Duration;
 use nanocode_http::{Client, Method};
 use serde_json::{Value, json};
 
+use crate::model::Hand;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const WAIT_MS: u64 = 20_000;
 const ERROR_BODY_SHOWN: usize = 200;
@@ -50,6 +52,7 @@ pub struct Session {
     pub turns: u64,
     pub events: u64,
     pub created_ms: i64,
+    pub hand: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +131,19 @@ fn session(value: &Value) -> Session {
         turns: count(value, "turns"),
         events: count(value, "events"),
         created_ms: number(value, &["created_ms"]).unwrap_or_default(),
+        hand: value.get("hand").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+fn hand(value: &Value) -> Hand {
+    Hand {
+        id: text(value, &["id"]),
+        name: text(value, &["name"]),
+        kind: text(value, &["kind"]),
+        os: text(value, &["os"]),
+        directory: text(value, &["directory"]),
+        online: value.get("online").and_then(Value::as_bool) == Some(true),
+        seen_ms: number(value, &["seen_ms"]).unwrap_or_default(),
     }
 }
 
@@ -306,13 +322,17 @@ impl Api {
         Ok(Page { events, next })
     }
 
-    pub async fn create(&self, harness: &str) -> Answer<Session> {
-        let value = self
-            .post(
-                "/sessions",
-                json!({ "scope": self.scope, "harness": harness }),
-            )
-            .await?;
+    pub async fn hands(&self) -> Answer<Vec<Hand>> {
+        let value = self.get("/hands").await?;
+        Ok(list(&value, "hands").iter().map(hand).collect())
+    }
+
+    pub async fn create(&self, harness: &str, hand: Option<&str>) -> Answer<Session> {
+        let mut body = json!({ "scope": self.scope, "harness": harness });
+        if let Some(hand) = hand {
+            body["hand"] = json!(hand);
+        }
+        let value = self.post("/sessions", body).await?;
         let mut created = session(&value);
         if created.backend.is_empty() {
             harness.clone_into(&mut created.backend);

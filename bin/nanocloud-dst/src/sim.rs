@@ -40,6 +40,8 @@ const DRIVERS_MAX: usize = 3;
 const DRIVE_TICKS: (u64, u64) = (5, 40);
 const DRIVE_GAP_MS: (u64, u64) = (50, 500);
 const FENCED_DRIVES_MAX: u64 = 3;
+const HAND_CALLS_PER_MILLE: u64 = 250;
+const HAND_CALL_BYTES: usize = 64;
 
 struct Mock {
     sql: Arc<PgSql>,
@@ -74,7 +76,7 @@ impl Platform for Mock {
 
     fn drive(
         self: Arc<Self>,
-        _host: Arc<dyn Host>,
+        host: Arc<dyn Host>,
         claimed: Claimed,
     ) -> Boxed<'static, Result<(), String>> {
         Box::pin(async move {
@@ -103,6 +105,9 @@ impl Platform for Mock {
                     break Err("durability state owner was fenced".to_owned());
                 }
                 unfenced(&claimed.id);
+                if rt::chance(HAND_CALLS_PER_MILLE) {
+                    hand_call(&*host, &claimed).await;
+                }
                 let kind = if tick == ticks { "idle" } else { "tick" };
                 match sessions::event(&*self.sql, &claimed, 1, kind, "{}").await {
                     Ok(Some(_)) if tick == ticks => break Ok(true),
@@ -120,6 +125,18 @@ impl Platform for Mock {
     fn automate<'a>(&'a self, _holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>> {
         Box::pin(async { Ok(()) })
     }
+}
+
+async fn hand_call(host: &dyn Host, claimed: &Claimed) {
+    if host.partition(&claimed.scope) != claimed.part {
+        return;
+    }
+    let script = world::call_script();
+    let answer = host
+        .run(&claimed.scope, claimed.lease, &script, HAND_CALL_BYTES)
+        .await;
+    let not_run = matches!(answer, Err(sessions::RunError::NotRun(_)));
+    world::answered(rt::current_node(), &claimed.scope, &script, not_run);
 }
 
 struct Agent {

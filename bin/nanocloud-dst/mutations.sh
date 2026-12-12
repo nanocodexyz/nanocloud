@@ -27,12 +27,14 @@ mutations=(
     "session-unleased@$sessions@s/ AND EXISTS \(SELECT 1 FROM nanocode_log_fence.*?BIGINT\)\)//@0..500"
     "session-unfenced@$sessions@s/ AND epoch = CAST\(..::text AS BIGINT\) RETURNING events/ RETURNING events/@0..500"
     "driver-never-settles@$sessions@s/                    _ => false,/                    _ => true,/@0..500"
-    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@17800..17900"
-    "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@0..100"
+    "lapsed-owner-kept@$replica@s/if shared\.log\.held\(Partition\(part\)\) != Some\(epoch\) \{/if false \&\& Some(epoch).is_some() {/@300..400"
+    "lost-agent-kept@$sessions@s/spawn\(agent\.stop\(\)\);/spawn(agent.leave());/@100..200"
     "run-not-cancelled@$replica@s/pin!\(lapsed\(shared, part, epoch\)\)/pin!(std::future::pending::<()>())/@0..2000"
     "run-unfenced@$replica@s/        shared\.hands\.fence\(scope, epoch\)\.await\?;\n//@0..2000"
     "busy-part-released@$replica@s/\.partition\(\|part\| !shared\.busy\(\*part\)\)/.partition(|_| true)/@0..2000"
     "shard-load-misrouted@$shards@s/self\.of\(part\)\.load\(part, scope\)/self.shards[0].load(part, scope)/@0..300"
+    "hand-call-lapse-not-run@$replica@s/Err\(Interrupted::Lapsed\) => \{\n(\s*)return Err\(sessions::RunError::Unknown/Err(Interrupted::Lapsed) => {\n\$1return Err(sessions::RunError::NotRun/@0..2000"
+    "hand-call-error-not-run@$replica@s/Err\(Interrupted::Hand\(error\)\) => \{\n(\s*)return Err\(sessions::RunError::Unknown/Err(Interrupted::Hand(error)) => {\n\$1return Err(sessions::RunError::NotRun/@0..2000"
 )
 caught=0
 missed=0

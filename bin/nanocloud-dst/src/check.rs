@@ -376,13 +376,31 @@ pub fn audit(
         }
     }
 
-    let (writes, claimed, lease_ms) = world::state(|state| {
+    let (writes, claimed, lease_ms, calls) = world::state(|state| {
         (
             state.writes.clone(),
             state.claimed_us.clone(),
             state.lease_ms,
+            state.hand_calls.clone(),
         )
     });
+    for call in calls.iter().filter(|call| call.not_run) {
+        if let Some(write) = writes
+            .iter()
+            .find(|write| write.script == call.script && write.landed_us.is_some())
+        {
+            fail(format!(
+                "I11 hand call reported not run yet applied: n{} told the session {} {} was not run at {} us, but its write from n{} at epoch {} landed at {:?} us, so a retry would apply it twice",
+                call.node,
+                call.scope,
+                call.script,
+                call.at_us,
+                write.node,
+                write.epoch,
+                write.landed_us
+            ));
+        }
+    }
     for write in &writes {
         if let Some(landed) = write.landed_us
             && let Some(rerun) = executions.iter().find(|execution| {

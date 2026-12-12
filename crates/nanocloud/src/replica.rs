@@ -2079,28 +2079,27 @@ impl sessions::Host for Shared {
         lease: u64,
         script: &'a str,
         budget: usize,
-    ) -> sessions::Boxed<'a, Result<(i64, String), String>> {
+    ) -> sessions::Boxed<'a, Result<(i64, String), sessions::RunError>> {
         Box::pin(async move {
             let part = self.log.partition(scope);
             if self.leased(part.0) != Some(lease) {
-                return Err(format!(
+                return Err(sessions::RunError::NotRun(format!(
                     "partition {} lease {lease} is no longer held here",
                     part.0
-                ));
+                )));
             }
             let settings = self.hands.settings();
             if script.len() > settings.script_bytes {
-                return Err(format!(
+                return Err(sessions::RunError::NotRun(format!(
                     "script has {} bytes, over the {} byte limit",
                     script.len(),
                     settings.script_bytes
-                ));
+                )));
             }
             let budget = budget.min(settings.output_bytes);
-            let (mut claim, retired) = self
-                .hands
-                .claim(scope, lease)
-                .map_err(|error| format!("sandbox: {}", error.kind()))?;
+            let (mut claim, retired) = self.hands.claim(scope, lease).map_err(|error| {
+                sessions::RunError::NotRun(format!("sandbox: {}", error.kind()))
+            })?;
             if let Some(retired) = retired {
                 Counters::bump(&self.counters.hands_retired);
                 let epoch = self
@@ -2110,17 +2109,29 @@ impl sessions::Host for Shared {
             }
             let ran = match hand_run(self, scope, lease, &mut claim, script, budget).await {
                 Ok(ran) => ran,
-                Err(Interrupted::Hand(error)) => return Err(format!("sandbox: {}", error.kind())),
+                Err(Interrupted::Hand(HandError::Fenced)) => {
+                    return Err(sessions::RunError::NotRun(format!(
+                        "sandbox: {}",
+                        HandError::Fenced.kind()
+                    )));
+                }
+                Err(Interrupted::Hand(error)) => {
+                    return Err(sessions::RunError::Unknown(format!(
+                        "sandbox: {}",
+                        error.kind()
+                    )));
+                }
                 Err(Interrupted::Lapsed) => {
-                    return Err(format!(
-                        "partition {} lease {lease} lapsed during the run, which was cancelled; its outcome is unknown",
+                    return Err(sessions::RunError::Unknown(format!(
+                        "partition {} lease {lease} lapsed during the run, which was cancelled",
                         part.0
-                    ));
+                    )));
                 }
             };
             drop(claim);
-            let output = body::unescape(&ran.output)
-                .map_err(|_| "sandbox output is not escaped text".to_owned())?;
+            let output = body::unescape(&ran.output).map_err(|_| {
+                sessions::RunError::Unknown("sandbox output is not escaped text".to_owned())
+            })?;
             Ok((ran.exit, output))
         })
     }

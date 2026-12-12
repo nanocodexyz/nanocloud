@@ -16,7 +16,7 @@ use nanocode_tui::ui::text::Line;
 
 use crate::api::{Answer, Api, ApiError, Automation, Event, Page, Run, Session, WAIT_MS};
 use crate::config;
-use crate::model::{Log, needs_you, running, title_of};
+use crate::model::{Hand, Log, needs_you, running, title_of};
 
 pub const BACKENDS: [&str; 2] = ["claude", "codex"];
 const HOME_STALE: Duration = Duration::from_secs(30);
@@ -39,6 +39,7 @@ pub enum Msg {
     Interrupted(u64, Answer<bool>),
     Preview(String, u64, Answer<Page>),
     Automations(Answer<Vec<Automation>>),
+    Hands(Answer<Vec<Hand>>),
     Ran(Answer<(String, u64)>),
     Paused(String, Answer<bool>),
     Runs(String, Answer<Vec<Run>>),
@@ -90,6 +91,7 @@ pub struct Tab {
     pub review: Option<Review>,
     pub review_on_load: bool,
     pub backend: usize,
+    pub hand: Option<String>,
     pub stopping: bool,
 }
 
@@ -97,6 +99,7 @@ pub struct Tab {
 pub enum Pane {
     Sessions,
     Automations,
+    Hands,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +138,9 @@ pub struct Home {
     pub automation: usize,
     pub runs: Option<(String, Vec<Run>)>,
     pub runs_loading: Option<String>,
+    pub hands: Option<Vec<Hand>>,
+    pub hands_loading: bool,
+    pub hand: usize,
 }
 
 pub enum Overlay {
@@ -228,6 +234,7 @@ impl Tab {
             review: None,
             review_on_load: false,
             backend: 0,
+            hand: None,
             stopping: false,
         }
     }
@@ -287,6 +294,9 @@ impl App {
                 automation: 0,
                 runs: None,
                 runs_loading: None,
+                hands: None,
+                hands_loading: false,
+                hand: 0,
             },
             tabs: Vec::new(),
             active: None,
@@ -682,7 +692,10 @@ impl App {
                 tab.sending = true;
                 tab.log.turn_started = Some(Instant::now());
                 let backend = BACKENDS[tab.backend];
-                self.task(async move { Msg::Created(key, api.create(backend).await) });
+                let hand = tab.hand.clone();
+                self.task(
+                    async move { Msg::Created(key, api.create(backend, hand.as_deref()).await) },
+                );
             }
             Some(id) => {
                 tab.log.said(&text);
@@ -769,6 +782,37 @@ impl App {
             width: 0,
             scroll: 0,
         });
+    }
+
+    fn hands(&mut self) {
+        if self.home.hands_loading {
+            return;
+        }
+        self.home.hands_loading = true;
+        let api = self.api.clone();
+        self.task(async move { Msg::Hands(api.hands().await) });
+    }
+
+    fn cycle_hand(&mut self) {
+        let online: Vec<String> = self
+            .home
+            .hands
+            .iter()
+            .flatten()
+            .filter(|hand| hand.online)
+            .map(|hand| hand.id.clone())
+            .collect();
+        let Some(tab) = self.tab_mut() else {
+            return;
+        };
+        tab.hand = match tab
+            .hand
+            .as_ref()
+            .and_then(|id| online.iter().position(|o| o == id))
+        {
+            Some(index) => online.get(index + 1).cloned(),
+            None => online.first().cloned(),
+        };
     }
 
     fn automations(&mut self) {
@@ -1038,6 +1082,19 @@ impl App {
                     }
                 }
             }
+            Msg::Hands(answer) => {
+                self.home.hands_loading = false;
+                match answer {
+                    Ok(list) => {
+                        self.home.hand = self.home.hand.min(list.len().saturating_sub(1));
+                        self.home.hands = Some(list);
+                    }
+                    Err(error) => {
+                        self.home.hands.get_or_insert_with(Vec::new);
+                        self.failed("hands", &error);
+                    }
+                }
+            }
             Msg::Ran(answer) => match answer {
                 Ok((session, turn)) => {
                     if let Some(listed) = self
@@ -1265,10 +1322,14 @@ impl App {
         if pressed(&key, KeyCode::Tab) || key.code == KeyCode::BackTab {
             self.home.pane = match self.home.pane {
                 Pane::Sessions => Pane::Automations,
-                Pane::Automations => Pane::Sessions,
+                Pane::Automations => Pane::Hands,
+                Pane::Hands => Pane::Sessions,
             };
             if self.home.pane == Pane::Automations && self.home.automations.is_none() {
                 self.automations();
+            }
+            if self.home.pane == Pane::Hands {
+                self.hands();
             }
             if self.home.pane == Pane::Sessions {
                 self.maybe_refresh_home();
@@ -1296,10 +1357,19 @@ impl App {
                     checking: false,
                 });
             }
+            (KeyCode::Char('h'), _) => {
+                self.home.pane = if self.home.pane == Pane::Hands {
+                    Pane::Sessions
+                } else {
+                    self.hands();
+                    Pane::Hands
+                };
+            }
             (KeyCode::Char('n'), _) => self.open_draft(),
             (KeyCode::Char('t'), Some('g')) => self.cycle(true),
             (KeyCode::Char('T'), Some('g')) => self.cycle(false),
             _ if self.home.pane == Pane::Automations => self.automation_key(key, chord),
+            _ if self.home.pane == Pane::Hands => self.hand_key(key, chord),
             _ => self.session_key(key, chord),
         }
     }
@@ -1350,6 +1420,27 @@ impl App {
                 self.home.filter.get_or_insert_with(String::new);
             }
             (KeyCode::Esc, _) if self.home.filter.take().is_some() => self.rebuild_rows(),
+            _ => {}
+        }
+    }
+
+    fn hand_key(&mut self, key: KeyEvent, chord: Option<char>) {
+        let count = self.home.hands.as_ref().map_or(0, Vec::len);
+        match (key.code, chord) {
+            (KeyCode::Char('j') | KeyCode::Down, _) => {
+                self.home.hand = (self.home.hand + 1).min(count.saturating_sub(1));
+            }
+            (KeyCode::Char('k') | KeyCode::Up, _) => {
+                self.home.hand = self.home.hand.saturating_sub(1);
+            }
+            (KeyCode::Char('g'), Some('g')) | (KeyCode::Home, _) => self.home.hand = 0,
+            (KeyCode::Char('G') | KeyCode::End, _) => {
+                self.chord = None;
+                self.home.hand = count.saturating_sub(1);
+            }
+            (KeyCode::Char('r'), _) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.hands();
+            }
             _ => {}
         }
     }
@@ -1424,6 +1515,13 @@ impl App {
             }
             if tab.id.is_none() && pressed(&key, KeyCode::Tab) {
                 tab.backend = (tab.backend + 1) % BACKENDS.len();
+                return;
+            }
+            if tab.id.is_none() && key.code == KeyCode::BackTab {
+                if self.home.hands.is_none() {
+                    self.hands();
+                }
+                self.cycle_hand();
                 return;
             }
             if let ComposerAction::Submit(text) = tab.composer.handle_key(key) {
