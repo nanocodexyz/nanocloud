@@ -8,9 +8,9 @@ use crate::{
     sessions::Host,
 };
 
-const DONE: &str = "\n.done\n";
-const EXIT_NOT_FILE: i64 = 20;
-const EXIT_MISSING: i64 = 21;
+pub(crate) const DONE: &str = "\n.done\n";
+pub(crate) const EXIT_NOT_FILE: i64 = 20;
+pub(crate) const EXIT_MISSING: i64 = 21;
 
 const LIST: &str = r#"cd -- "$P" 2>/dev/null || { [ -e "$P" ] && exit 20; exit 21; }
 for f in * .[!.]* ..?*; do
@@ -22,21 +22,21 @@ for f in * .[!.]* ..?*; do
 done
 printf '\n.done\n'"#;
 
-const READ: &str = r#"[ -f "$P" ] || { [ -e "$P" ] && exit 20; exit 21; }
+pub(crate) const READ: &str = r#"[ -f "$P" ] || { [ -e "$P" ] && exit 20; exit 21; }
 base64 < "$P" | tr -d '\n'
 printf '\n.done\n'"#;
 
-const WRITE: &str = r#"[ -d "$P" ] && exit 20
+pub(crate) const WRITE: &str = r#"[ -d "$P" ] && exit 20
 mkdir -p -- "$(dirname -- "$P")" 2>/dev/null || exit 20
 printf '%s' "$C" | base64 -d > "$P" 2>/dev/null || exit 20
 wc -c < "$P"
 printf '\n.done\n'"#;
 
-const REMOVE: &str = r#"[ -e "$P" ] || [ -L "$P" ] || exit 21
+pub(crate) const REMOVE: &str = r#"[ -e "$P" ] || [ -L "$P" ] || exit 21
 rm -rf -- "$P" 2>/dev/null || exit 20
 printf '\n.done\n'"#;
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r#"'\''"#))
 }
 

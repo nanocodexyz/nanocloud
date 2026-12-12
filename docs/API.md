@@ -1,6 +1,6 @@
 # nanocloud API
 
-Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, OpenAI-compatible chat completions, workspace files, subagents, webhooks, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
+Every route is JSON over HTTP/1.1 on the serve port. This page covers authentication and API keys, backends and models, sessions and turns, streaming, OpenAI-compatible chat completions, hands, workspace files, subagents, webhooks, idempotency, usage, errors and pagination; the README covers scopes, automations and how sessions run.
 
 ## Authentication
 
@@ -62,7 +62,7 @@ A session is one agent conversation on one backend and model. A turn is one prom
 
 | Method | Path | Body | Answer |
 |---|---|---|---|
-| POST | `/v1/sessions` | `{"scope","harness"?,"model"?,"thinking"?,"title"?,"instructions"?,"prompt"?}` | 201 session, with `"turn"` when `prompt` started one; 200 for a replayed `Idempotency-Key` |
+| POST | `/v1/sessions` | `{"scope","harness"?,"model"?,"thinking"?,"title"?,"instructions"?,"hand"?,"prompt"?}` | 201 session, with `"turn"` when `prompt` started one; 200 for a replayed `Idempotency-Key` |
 | GET | `/v1/sessions?scope=S&limit=N&before=ID&deleted=1` | | `{"sessions":[session],"next"}`, newest first |
 | GET | `/v1/sessions/{id}` | | session |
 | POST | `/v1/sessions/{id}` | `{"title"}` | session; `null` clears the title |
@@ -78,7 +78,7 @@ A session is one agent conversation on one backend and model. A turn is one prom
 
 `harness` defaults to the server's `harness=` setting (`claude` when unset) and `model` to that harness's entry in `models=HARNESS:MODEL,...` (for example `models=codex:gpt-6.2-astra`), else the backend's default model. `thinking` is a nanocode thinking level (`low`, `medium`, `high`, …); `instructions` are added to the agent's own system prompt.
 
-A session is `{"id","scope","harness","model","title","thinking","created_ms","epoch","node","turns","events","state","error"?,"deleted_ms","usage"}`, where `state` is `queued` or `running` while a turn waits or runs, `failed` when the latest turn failed, else `idle`. A turn is `{"session","turn","request_id","origin","state","prompt","created_ms","started_ms","ended_ms","final_message","error","usage"}`, with `state` one of `queued`, `running`, `cancelling`, `done`, `failed`, `cancelled`. `usage` is `{"input_tokens","cached_input_tokens","cache_write_input_tokens","output_tokens","reasoning_output_tokens","total_tokens","cost_nano_usd"}` as the backend reported it, and a session's or `/v1/usage`'s totals sum it over turns (`cost_nano_usd` is `null` when no turn was priced).
+A session is `{"id","scope","harness","model","title","thinking","hand","created_ms","epoch","node","turns","events","state","error"?,"deleted_ms","usage"}`, where `state` is `queued` or `running` while a turn waits or runs, `failed` when the latest turn failed, else `idle`. A turn is `{"session","turn","request_id","origin","state","prompt","created_ms","started_ms","ended_ms","final_message","error","usage"}`, with `state` one of `queued`, `running`, `cancelling`, `done`, `failed`, `cancelled`. `usage` is `{"input_tokens","cached_input_tokens","cache_write_input_tokens","output_tokens","reasoning_output_tokens","total_tokens","cost_nano_usd"}` as the backend reported it, and a session's or `/v1/usage`'s totals sum it over turns (`cost_nano_usd` is `null` when no turn was priced).
 
 ```sh
 S=$(curl -s -X POST $NC/v1/sessions -H "authorization: Bearer $KEY" \
@@ -141,9 +141,37 @@ const result = streamText({ model: nanocloud("pi/claude-sonnet-4-5"), prompt: "C
 for await (const text of result.textStream) process.stdout.write(text);
 ```
 
+## Hands
+
+A session's tools run on a hand. The agent gets its harness's own tools (Claude: `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` and the rest of Claude Code's set; Codex: Code Mode cells calling the same tools), and nanocode's remote Code Mode carries each call to the hand and its answer back. There are two kinds:
+
+- **hosted** (the default): the scope's own sandbox in the cluster (`hands=sandboxless` or a kata pod), whose `/work` persists across the scope's sessions and is the workspace the Files routes below read. It starts with the scope's first session on the replica holding the scope and stops when its last session there lets go.
+- **native**: a machine of yours. One command on it dials out to nanocloud over a WebSocket (no inbound port), registers under the API key's owner, reconnects by itself after a drop, and serves the tools in the directory you pick:
+
+```sh
+NANOCLOUD_KEY=$KEY nanocloud connect $NC name=laptop dir=~/work
+# nanocloud hand laptop serving /Users/me/work through http://…
+# hand: connected
+```
+
+`connect` takes `key=` (or `NANOCLOUD_KEY`), `name=` (lowercase letters, digits, `.`, `_`, `-`; default the machine's name) and `dir=` (default the current directory). An `https://` URL is dialled as `wss://`; a plain `http://` URL on a private network (a tailnet) is dialled through a loopback relay the command runs, since the hand sends its key in the clear only to loopback.
+
+| Method | Path | Body | Answer |
+|---|---|---|---|
+| GET | `/v1/hands` | | `{"hands":[{"id","name","kind","os","directory","online","seen_ms","created_ms"}]}`: the caller's native hands (every one for an admin key), `online` while one is connected and seen within the last 30 s |
+
+`POST /v1/sessions` with `"hand":"<id or name>"` runs the session on that native hand; without it the session runs on its scope's hosted hand. A native hand's session is driven by the replica holding that hand's partition, and a hand that dials another replica is relayed there, so the session and the hand's socket meet on one replica. Every call a hand gets is recorded in Postgres before it is sent: a call in flight when its hand drops is answered from the hand's own record if the same hand process reconnects within 15 s, and otherwise ends as a `tool.result` with `"status":"unknown"` and `"outcome_unknown":true` (the agent is told it may or may not have run and not to repeat it blindly), never sent again. A turn whose hand is offline waits 15 s for it and then fails its tool calls as not dispatched.
+
+```sh
+curl -s $NC/v1/hands -H "authorization: Bearer $KEY"
+# {"hands":[{"id":"h3f2a…","name":"laptop","kind":"native","os":"macos","directory":"/Users/me/work","online":true,"seen_ms":…,"created_ms":…}]}
+curl -sN -X POST $NC/v1/sessions -H "authorization: Bearer $KEY" -H 'accept: text/event-stream' \
+  -d '{"scope":"demo","harness":"codex","hand":"laptop","prompt":"Create notes.md listing the files here"}'
+```
+
 ## Files
 
-Every session of a scope shares one workspace: the `/work` directory of the scope's hand, where the agent's `sandbox_shell` runs. These routes read and change it from outside, on the node holding the scope (another node forwards the request there). `path` is relative to the workspace, without `..` segments.
+Every session of a scope that runs on its hosted hand shares one workspace: the hosted hand's `/work` directory. These routes read and change it from outside, on the node holding the scope (another node forwards the request there). `path` is relative to the workspace, without `..` segments.
 
 | Method | Path | Body | Answer |
 |---|---|---|---|

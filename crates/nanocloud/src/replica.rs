@@ -485,6 +485,16 @@ pub async fn serve(stores: Stores, settings: Settings, hands: Hands) -> Result<(
             .map_err(|error| format!("accept: {error}"))?;
         let shared = Arc::clone(&shared);
         spawn(async move {
+            let stream = match shared.platform.clone() {
+                Some(platform) => {
+                    let host = Arc::clone(&shared) as Arc<dyn sessions::Host>;
+                    match platform.socket(host, stream).await {
+                        Some(stream) => stream,
+                        None => return,
+                    }
+                }
+                None => stream,
+            };
             if shared.inbound.free() == 0 {
                 Counters::bump(&shared.counters.connections_refused);
                 return Conn::refuse(stream).await;
@@ -2051,6 +2061,16 @@ impl sessions::Host for Shared {
 
     fn scope_valid(&self, scope: &str) -> bool {
         body::scope_valid(scope, &self.settings.limits)
+    }
+
+    fn holder(&self, part: u32) -> sessions::Boxed<'_, Option<String>> {
+        Box::pin(async move {
+            holder(self, Partition(part), true)
+                .await
+                .ok()
+                .flatten()
+                .map(|holder| holder.to_string())
+        })
     }
 
     fn run<'a>(

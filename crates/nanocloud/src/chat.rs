@@ -285,6 +285,7 @@ impl Engine {
                         &ask.thinking,
                         &ask.instructions,
                         key,
+                        "",
                     ],
                 )
                 .await?;

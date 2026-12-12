@@ -72,10 +72,14 @@ dependencies = [
  "nanocode-executor",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-kube",
  "nanocode-partitions",
+ "nanocode-process-contracts",
+ "nanocode-psh",
+ "nanocode-psh-embedded",
  "nanocode-scope",
  "nanocode-shell",
  "nanocode-store-sql",
@@ -83,9 +87,11 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tool-host",
+ "nanocode-tool-runtime",
  "nanocode-turnlog",
  "nanocode-workspace",
  "nanocode-workspace-fs",
+ "psh",
  "serde_json",
 ]
 
@@ -920,6 +926,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-psh"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-home",
+]
+
+[[package]]
+name = "nanocode-psh-embedded"
+version = "0.7.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-process",
+ "psh",
+]
+
+[[package]]
 name = "nanocode-schema"
 version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
@@ -1260,6 +1283,19 @@ version = "0.7.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
 
 [[package]]
+name = "psh"
+version = "0.0.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-sys",
+ "psh-classify",
+ "psh-engine",
+ "psh-os",
+ "psh-syntax",
+ "psh-utils",
+]
+
+[[package]]
 name = "psh-classify"
 version = "0.0.0"
 source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
@@ -1274,6 +1310,16 @@ source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec
 dependencies = [
  "psh-regex",
  "psh-syntax",
+]
+
+[[package]]
+name = "psh-os"
+version = "0.0.0"
+source = "git+https://github.com/nanocodexyz/nanocode?rev=aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72#aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72"
+dependencies = [
+ "nanocode-sys",
+ "nanocode-windows-sys",
+ "psh-engine",
 ]
 
 [[package]]

@@ -27,6 +27,12 @@ nanocode-shell = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa219
 nanocode-workspace = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 nanocode-workspace-fs = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 nanocode-tool-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-tool-runtime = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-process-contracts = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-psh = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-psh-embedded = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+psh = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
+nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 nanocode-agent = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72", default-features = false, features = ["full"] }
 nanocode-agent-host = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }
 nanocode-subagents = { git = "https://github.com/nanocodexyz/nanocode", rev = "aa2195f9f39c79abbb55ec5ca2d85c9d4a781d72" }

@@ -7,6 +7,7 @@ mod clock;
 mod drive;
 mod files;
 mod hand;
+mod handlink;
 mod hands;
 mod http;
 mod platform;
@@ -23,7 +24,7 @@ use nanocode_store_sql::{PgBounds, PgLimits, PgOptions, PgPool, PgSql};
 use nanocode_turnlog::parted::{PartStore, PartedLog, SqlParts};
 use nanocode_workspace_fs::{Caps, SqlStore};
 
-const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= harness= models=HARNESS:MODEL,... credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= stream_ms_max= stream_keepalive_ms= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
+const USAGE: &str = "nanocloud migrate [URL] [shard1=URL ... parts=N role_timeouts=1] | serve [URL] [shard1=URL shard2=URL ... listen=HOST:PORT advertise=HOST:PORT linger_ms= chaos=0|1 parts= pool= lease_pool= threads= lease_ms= member_ms= grace_ms= tick_ms= renew_ms= renew_deadline_ms= batch= queue= folds_bytes= connections_max= forwards_max= buffers= forward_idle= hands=sandboxless|kata hands_max= hands_running= hands_memory= hands_memory_percent= hand_bytes= run_bytes= hand_nice= hands_pool= run_ms= hand_idle_ms= hands_namespace= hand_image= runtime_class= hand_cpu= hand_memory= hand_storage= hand_storage_class= hand_privileged=1 hand_start_ms= admin_token= auth_cache_ms= auth_pool= platform=0|1 platform_pool= harness= models=HARNESS:MODEL,... credentials=DIR session_tick_ms= session_rest_ms= session_idle_ms= drivers_max= platform_bytes= tool_bytes= event_bytes= events_wait_ms_max= events_page= stream_ms_max= stream_keepalive_ms= fires_max=] | hand [listen=HOST:PORT root=DIR run_ms= script_bytes= output_bytes= connections_max=] | connect URL key=API_KEY [name=HAND dir=DIR threads=] | drive ADMIN_URL replicas=A,B [parts= concurrency= scopes= scope_first= seconds= writes= threads= retry_ms= pause_ms= sample_ms= ready_s= route=any|owner route_ms= adversarial= adversarial_seed= adversarial_kinds=busy,... adversarial_ms= unreadable_max= kill=PID|http@S signal=KILL|TERM victim=ADDR | handoff=ADDR@S]";
 const MEMBERS_CREATE: &str =
     "CREATE TABLE IF NOT EXISTS nanocloud_member (node TEXT PRIMARY KEY, seen_ms BIGINT NOT NULL)";
 const MEMBERS_PRESENCE: &str =
@@ -273,6 +274,7 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
         let tables: Vec<SqlStatement<'_>> = platform::TABLES
             .iter()
             .chain(auth::TABLES.iter())
+            .chain(handlink::TABLES.iter())
             .map(|sql| SqlStatement {
                 sql,
                 params: Vec::new(),
@@ -284,6 +286,9 @@ fn migrate(url: &str, options: &Options) -> Result<(), String> {
         nanocode_gatelog::SqlGates::log(Arc::clone(&sql))
             .await
             .map_err(|error| format!("migrate gate log: {error}"))?;
+        handlink::migrate(&*sql)
+            .await
+            .map_err(|error| format!("migrate hand requests: {error}"))?;
         println!("migrated parts={parts} shards={}", pools.len());
         Ok(())
     })
@@ -531,7 +536,26 @@ fn serve(url: &str, options: &Options) -> Result<(), String> {
                     .await;
                 checked.map_err(|error| format!("schema behind (run migrate): {error}"))?;
                 let output_bytes = hands.settings().output_bytes;
-                Some(platform::Engine::open(settings, sql, advertise.clone(), output_bytes).await?)
+                {
+                    let port = listen
+                        .rsplit_once(':')
+                        .and_then(|(_, port)| port.parse().ok())
+                        .ok_or_else(|| format!("listen={listen} names no port"))?;
+                    let keys = guard
+                        .clone()
+                        .map(|keys| keys as Arc<dyn sessions::Guard>);
+                    Some(
+                        platform::Engine::open(
+                            settings,
+                            sql,
+                            advertise.clone(),
+                            output_bytes,
+                            keys,
+                            port,
+                        )
+                        .await?,
+                    )
+                }
             }
             None => None,
         };
@@ -719,7 +743,32 @@ fn hand(options: &Options) -> Result<(), String> {
     runtime(1)?.block_on(hand::serve(settings))
 }
 
+fn connect(url: &str, options: &Options) -> Result<(), String> {
+    let key = options
+        .text("key")
+        .filter(|key| !key.is_empty())
+        .ok_or("connect needs key=API_KEY or NANOCLOUD_KEY")?
+        .to_owned();
+    let name = match options.text("name") {
+        Some(name) => name.to_owned(),
+        None => nanocode_tool_runtime::remote::Hand::machine_name()
+            .map_err(|error| error.to_string())?,
+    };
+    let directory = match options.text("dir") {
+        Some(directory) => std::path::PathBuf::from(directory),
+        None => std::env::current_dir().map_err(|error| format!("dir: {error}"))?,
+    };
+    let shell = nanocode_psh::shell().map_err(|error| format!("psh: {error}"))?;
+    nanocode_home::shell::choose(shell).map_err(|_| "psh: a shell was already chosen")?;
+    nanocode_psh_embedded::embed().map_err(|_| "psh: an embedded shell was already set")?;
+    runtime(options.number("threads", 2)?)?.block_on(handlink::connect(url, &key, &name, directory))
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = nanocode_psh::serve_if_requested(|arguments| psh::run_with(arguments, &[]))
+    {
+        return code;
+    }
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
     let mut url = std::env::var("DATABASE_URL")
@@ -745,6 +794,7 @@ fn main() -> ExitCode {
         ("serve", Some(url)) => serve(&url, &options),
         ("drive", Some(url)) => drive::run(&url, &options),
         ("hand", _) => hand(&options),
+        ("connect", Some(url)) => connect(&url, &options),
         _ => Err(USAGE.to_owned()),
     };
     match result {

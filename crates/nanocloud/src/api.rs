@@ -17,7 +17,7 @@ use crate::{
 const TERMINAL: [&str; 3] = ["turn.done", "turn.failed", "turn.cancelled"];
 const EVENT_STREAM: &str = "text/event-stream";
 
-const SESSION_OPEN: &str = "INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms, title, thinking, instructions, idempotency) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), NULLIF($5::text, ''), NULLIF($6::text, ''), NULLIF($7::text, ''), NULLIF($8::text, '')) ON CONFLICT (scope, idempotency) WHERE idempotency IS NOT NULL DO NOTHING RETURNING id";
+const SESSION_OPEN: &str = "INSERT INTO nanocloud_session (id, scope, part, harness, model, created_ms, title, thinking, instructions, idempotency, hand) VALUES (uuidv7()::text, $1::text, CAST($2::text AS INTEGER), $3::text, $4::text, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT), NULLIF($5::text, ''), NULLIF($6::text, ''), NULLIF($7::text, ''), NULLIF($8::text, ''), NULLIF($9::text, '')) ON CONFLICT (scope, idempotency) WHERE idempotency IS NOT NULL DO NOTHING RETURNING id";
 const SESSION_BY_KEY: &str =
     "SELECT id FROM nanocloud_session WHERE scope = $1::text AND idempotency = $2::text";
 const SESSION_LIVE: &str = "SELECT CASE WHEN deleted_ms IS NULL THEN '1' ELSE '0' END FROM nanocloud_session WHERE id = $1::text";
@@ -220,10 +220,28 @@ impl Engine {
         let instructions = text_field(&body, "instructions")?;
         let prompt = text_field(&body, "prompt")?;
         let key = request_id(request.idempotency)?;
+        let hand = match text_field(&body, "hand")? {
+            "" => String::new(),
+            named => self
+                .links()
+                .resolve(request.authorization, named)
+                .await
+                .map_err(|_| Fault::Store)?
+                .ok_or(Fault::Bad("hand"))?,
+        };
         let (id, created) = self
             .insert_session(
                 host,
-                [&scope, &harness, &model, title, thinking, instructions, key],
+                [
+                    &scope,
+                    &harness,
+                    &model,
+                    title,
+                    thinking,
+                    instructions,
+                    key,
+                    &hand,
+                ],
             )
             .await?;
         let turn = if prompt.is_empty() {
@@ -245,9 +263,23 @@ impl Engine {
     pub(crate) async fn insert_session(
         &self,
         host: &dyn Host,
-        [scope, harness, model, title, thinking, instructions, key]: [&str; 7],
+        [
+            scope,
+            harness,
+            model,
+            title,
+            thinking,
+            instructions,
+            key,
+            hand,
+        ]: [&str; 8],
     ) -> Result<(String, bool), Fault> {
-        let part = host.partition(scope).to_string();
+        let part = if hand.is_empty() {
+            host.partition(scope)
+        } else {
+            host.partition(&crate::handlink::native_scope(hand))
+        }
+        .to_string();
         let rows = self
             .query(
                 "nanocloud_session_open",
@@ -261,6 +293,7 @@ impl Engine {
                     thinking,
                     instructions,
                     key,
+                    hand,
                 ],
             )
             .await?;

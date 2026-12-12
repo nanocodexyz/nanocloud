@@ -10,7 +10,7 @@ use std::{
 };
 
 use nanocode_durability_core::{Sql, SqlStatement, StoreError};
-use nanocode_executor::spawn;
+use nanocode_executor::{TcpStream, spawn};
 use nanocode_sync::future::{AbortHandle, abortable};
 
 use crate::{
@@ -44,6 +44,8 @@ pub trait Host: Send + Sync + 'static {
     fn leased(&self, part: u32) -> Option<u64>;
 
     fn scope_valid(&self, scope: &str) -> bool;
+
+    fn holder(&self, part: u32) -> Boxed<'_, Option<String>>;
 
     fn run<'a>(
         &'a self,
@@ -110,6 +112,14 @@ pub trait Platform: Send + Sync + 'static {
     ) -> Boxed<'static, Result<(), String>>;
 
     fn automate<'a>(&'a self, holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>>;
+
+    fn socket(
+        self: Arc<Self>,
+        _host: Arc<dyn Host>,
+        stream: TcpStream,
+    ) -> Boxed<'static, Option<TcpStream>> {
+        Box::pin(async move { Some(stream) })
+    }
 }
 
 pub enum Denied {

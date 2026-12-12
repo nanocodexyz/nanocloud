@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     str::FromStr,
     sync::{Arc, atomic::Ordering},
@@ -38,17 +38,17 @@ use nanocode_gates::GateStateStore;
 use nanocode_store_sql::PgSql;
 use nanocode_subagents::SubagentControl;
 use nanocode_sync::Atom;
-use nanocode_tool_host::{FunctionHandler, FunctionTool, ToolContext, Tools, embedded::HostFuture};
+use nanocode_tool_host::Tools;
 use serde_json::{Value, json};
 
 use crate::{
     backends, body,
     clock::Instant,
+    handlink,
     http::{Method, Out, Request, Sink},
     sessions::{self, Boxed, Claimed, Host},
 };
 
-const SHELL_TOOL: &str = "sandbox_shell";
 const CLAUDE_KEY: &str = "claude";
 const CODEX_KEY: &str = "codex";
 pub(crate) const ID_BYTES_MAX: usize = 64;
@@ -91,18 +91,18 @@ pub const TABLES: [&str; 25] = [
     "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS final_message TEXT",
     "ALTER TABLE nanocloud_session_input ADD COLUMN IF NOT EXISTS usage TEXT",
 ];
-pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation_run r JOIN nanocloud_automation a ON a.id = r.automation JOIN nanocloud_session_input i ON i.session = r.session JOIN nanocloud_session s ON s.id = i.session WHERE a.paused AND i.error IS NULL AND i.request_id IS NULL AND i.started_ms IS NULL AND i.ended_ms IS NULL AND i.final_message IS NULL AND i.usage IS NULL AND s.title IS NULL AND s.thinking IS NULL AND s.instructions IS NULL AND s.deleted_ms IS NULL AND s.idempotency IS NULL AND false";
+pub const CHECK: &str = "SELECT CAST(count(*) AS TEXT) FROM nanocloud_automation_run r JOIN nanocloud_automation a ON a.id = r.automation JOIN nanocloud_session_input i ON i.session = r.session JOIN nanocloud_session s ON s.id = i.session WHERE a.paused AND i.error IS NULL AND i.request_id IS NULL AND i.started_ms IS NULL AND i.ended_ms IS NULL AND i.final_message IS NULL AND i.usage IS NULL AND s.title IS NULL AND s.thinking IS NULL AND s.instructions IS NULL AND s.deleted_ms IS NULL AND s.idempotency IS NULL AND s.hand IS NULL AND NOT EXISTS (SELECT 1 FROM nanocloud_hand h WHERE h.online) AND false";
 
 macro_rules! session_columns {
     () => {
-        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), (SELECT CASE WHEN i.state = 'failed' THEN 'failed' ELSE 'idle' END FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), 'idle'), coalesce((SELECT i.error FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), ''), coalesce(s.title, ''), coalesce(s.thinking, ''), coalesce(CAST(s.deleted_ms AS TEXT), ''), u.counted, u.input, u.cached, u.output, u.reasoning, u.cost FROM nanocloud_session s LEFT JOIN LATERAL (SELECT CAST(count(i.usage) AS TEXT) AS counted, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'input_tokens' AS BIGINT)), 0) AS TEXT) AS input, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'cached_input_tokens' AS BIGINT)), 0) AS TEXT) AS cached, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'output_tokens' AS BIGINT)), 0) AS TEXT) AS output, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'reasoning_output_tokens' AS BIGINT)), 0) AS TEXT) AS reasoning, coalesce(CAST(sum(CAST(i.usage::jsonb ->> 'cost_nano_usd' AS BIGINT)) AS TEXT), '') AS cost FROM nanocloud_session_input i WHERE i.session = s.id) u ON TRUE"
+        "SELECT s.id, s.scope, s.harness, s.model, CAST(s.created_ms AS TEXT), CAST(s.epoch AS TEXT), coalesce(s.node, ''), CAST(s.turns AS TEXT), CAST(s.events AS TEXT), coalesce((SELECT max(i.state) FROM nanocloud_session_input i WHERE i.session = s.id AND i.state IN ('queued', 'started')), (SELECT CASE WHEN i.state = 'failed' THEN 'failed' ELSE 'idle' END FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), 'idle'), coalesce((SELECT i.error FROM nanocloud_session_input i WHERE i.session = s.id ORDER BY i.turn DESC LIMIT 1), ''), coalesce(s.title, ''), coalesce(s.thinking, ''), coalesce(CAST(s.deleted_ms AS TEXT), ''), u.counted, u.input, u.cached, u.output, u.reasoning, u.cost, coalesce(s.hand, '') FROM nanocloud_session s LEFT JOIN LATERAL (SELECT CAST(count(i.usage) AS TEXT) AS counted, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'input_tokens' AS BIGINT)), 0) AS TEXT) AS input, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'cached_input_tokens' AS BIGINT)), 0) AS TEXT) AS cached, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'output_tokens' AS BIGINT)), 0) AS TEXT) AS output, CAST(coalesce(sum(CAST(i.usage::jsonb ->> 'reasoning_output_tokens' AS BIGINT)), 0) AS TEXT) AS reasoning, coalesce(CAST(sum(CAST(i.usage::jsonb ->> 'cost_nano_usd' AS BIGINT)) AS TEXT), '') AS cost FROM nanocloud_session_input i WHERE i.session = s.id) u ON TRUE"
     };
 }
 pub(crate) use session_columns;
 pub(crate) const SESSION_ONE: &str = concat!(session_columns!(), " WHERE s.id = $1::text");
 const CANCEL: &str = "UPDATE nanocloud_session_input SET cancel = TRUE WHERE session = $1::text AND state IN ('queued', 'started') RETURNING CAST(turn AS TEXT)";
 pub(crate) const EVENTS: &str = "SELECT CAST(seq AS TEXT), CAST(at_ms AS TEXT), CAST(turn AS TEXT), kind, data FROM nanocloud_session_event WHERE session = $1::text AND seq > CAST($2::text AS BIGINT) ORDER BY nanocloud_session_event.seq LIMIT CAST($3::text AS BIGINT)";
-const LOADED: &str = "SELECT harness, model, summary, coalesce(thinking, ''), coalesce(instructions, '') FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
+const LOADED: &str = "SELECT harness, model, summary, coalesce(thinking, ''), coalesce(instructions, ''), coalesce(hand, '') FROM nanocloud_session WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT)";
 const SUMMARY: &str = "UPDATE nanocloud_session SET summary = $3::text WHERE id = $1::text AND epoch = CAST($2::text AS BIGINT) RETURNING id";
 const NEXT_INPUT: &str = "SELECT CAST(turn AS TEXT), prompt, state, CASE WHEN cancel THEN '1' ELSE '0' END, origin FROM nanocloud_session_input WHERE session = $1::text AND state IN ('queued', 'started') ORDER BY nanocloud_session_input.turn LIMIT 1";
 const CANCELLED: &str = "SELECT CASE WHEN cancel THEN '1' ELSE '0' END FROM nanocloud_session_input WHERE session = $1::text AND turn = CAST($2::text AS BIGINT)";
@@ -143,14 +143,7 @@ pub struct Settings {
     pub models: Vec<(String, String)>,
 }
 
-#[derive(Clone)]
-struct Route {
-    scope: String,
-    lease: u64,
-    host: Arc<dyn Host>,
-}
-
-type Routes = Arc<Atom<BTreeMap<String, Route>>>;
+type Routes = Arc<Atom<BTreeSet<String>>>;
 
 pub(crate) type Logins = BTreeMap<&'static str, Result<(), String>>;
 
@@ -163,6 +156,7 @@ pub struct Engine {
     logs: GateLogs,
     routes: Routes,
     me: String,
+    links: Arc<handlink::Links>,
 }
 
 struct Routed {
@@ -206,37 +200,6 @@ impl sessions::Stop for Live {
                     agent.session_id()
                 );
             }
-        })
-    }
-}
-
-struct Shell {
-    routes: Routes,
-    budget: usize,
-}
-
-impl FunctionHandler for Shell {
-    fn call<'a>(
-        &'a self,
-        _name: &'a str,
-        input: Value,
-        context: ToolContext<'a>,
-    ) -> HostFuture<'a, Result<Value, String>> {
-        let session = context.session_id().to_owned();
-        Box::pin(async move {
-            let script = input
-                .get("script")
-                .and_then(Value::as_str)
-                .ok_or("sandbox_shell needs a script string")?;
-            let route = self
-                .routes
-                .read(|routes| routes.get(&session).cloned())
-                .ok_or("this session no longer holds its sandbox")?;
-            let (exit, output) = route
-                .host
-                .run(&route.scope, route.lease, script, self.budget)
-                .await?;
-            Ok(json!({ "exit": exit, "output": output }))
         })
     }
 }
@@ -524,6 +487,8 @@ impl Engine {
         sql: Arc<PgSql>,
         me: String,
         output_bytes: usize,
+        guard: Option<Arc<dyn sessions::Guard>>,
+        port: u16,
     ) -> Result<Arc<Self>, String> {
         let gates = nanocode_gatelog::SqlGates::log(Arc::clone(&sql))
             .await
@@ -614,25 +579,19 @@ impl Engine {
                 Err(error) => eprintln!("nanocloud: {name} sessions will fail: {error}"),
             }
         }
-        let routes: Routes = Arc::new(Atom::new(BTreeMap::new()));
-        let shell = FunctionTool::new(
-            SHELL_TOOL,
-            "Run a shell script in this session's sandbox. The working directory /work persists across calls and across the sessions of the same scope. Returns the exit code and the combined output, cut to the output budget.",
-            json!({
-                "type": "object",
-                "properties": { "script": { "type": "string", "description": "The shell script to run." } },
-                "required": ["script"],
-                "additionalProperties": false,
-            }),
-            Arc::new(Shell {
-                routes: Arc::clone(&routes),
-                budget: settings.tool_bytes.min(output_bytes),
-            }),
-        );
+        let routes: Routes = Arc::new(Atom::new(BTreeSet::new()));
+        let links = handlink::Links::open(
+            Arc::clone(&sql),
+            guard,
+            me.clone(),
+            port,
+            settings.tool_bytes.min(output_bytes),
+        )
+        .await?;
+        let definitions = handlink::definitions()?;
         let tools = Tools::builder()
             .workspace(false)
             .web_search(false)
-            .tool(shell)
             .build()
             .map_err(|error| format!("tools: {error}"))?;
         let runtime = match (claude, openai, antigravity, pi) {
@@ -658,6 +617,8 @@ impl Engine {
                 Some(
                     builder
                         .tools(tools)
+                        .code_mode_host(links.code_mode_host(definitions))
+                        .map_err(|error| format!("hand tools: {error}"))?
                         .without_cua()
                         .runner_management(false)
                         .without_subagent_continuation()
@@ -679,7 +640,12 @@ impl Engine {
             logs,
             routes,
             me,
+            links,
         }))
+    }
+
+    pub(crate) fn links(&self) -> &handlink::Links {
+        &self.links
     }
 
     async fn subagents_running(&self, id: &str) -> bool {
@@ -690,7 +656,7 @@ impl Engine {
     }
 
     pub(crate) fn live_subagents(&self, id: &str) -> Option<&SubagentControl> {
-        if !self.routes.read(|routes| routes.contains_key(id)) {
+        if !self.routes.read(|routes| routes.contains(id)) {
             return None;
         }
         self.runtime.as_ref().and_then(Nanocode::subagents)
@@ -817,6 +783,7 @@ impl Engine {
         let summary = row.get(2).cloned().flatten();
         let thinking = cell(row, 3).map_err(|error| error.to_string())?.to_owned();
         let instructions = cell(row, 4).map_err(|error| error.to_string())?.to_owned();
+        let hand = cell(row, 5).map_err(|error| error.to_string())?.to_owned();
         let family = HarnessFamily::new(harness.as_str());
         let login = self
             .logins
@@ -836,16 +803,9 @@ impl Engine {
                 .fail(&claimed, "this server has no agent runtime".to_owned())
                 .await;
         };
-        self.routes.update(|routes| {
-            routes.insert(
-                claimed.id.clone(),
-                Route {
-                    scope: claimed.scope.clone(),
-                    lease: claimed.lease,
-                    host: Arc::clone(&host),
-                },
-            )
-        });
+        self.routes
+            .update(|routes| routes.insert(claimed.id.clone()));
+        let _bound = self.links.bind(&claimed.id, &claimed.scope, &hand, &host);
         let _routed = Routed {
             routes: Arc::clone(&self.routes),
             id: claimed.id.clone(),
@@ -885,9 +845,19 @@ impl Engine {
             if let Ok(thinking) = Thinking::from_str(&thinking) {
                 spawn = spawn.thinking(thinking);
             }
-            if !instructions.is_empty() {
-                spawn = spawn.instructions(instructions);
-            }
+            let note = match self.links.note(&hand).await {
+                Ok(note) => note,
+                Err(error) => return self.fail(&claimed, format!("hand: {error}")).await,
+            };
+            spawn = spawn.instructions(if instructions.is_empty() {
+                note
+            } else {
+                format!(
+                    "{instructions}
+
+{note}"
+                )
+            });
             spawn.build().await
         };
         let (agent, _events) = match opened {
@@ -1129,6 +1099,13 @@ impl Engine {
                 self.write_file(host, scope, request, query, out).await
             }
             (Method::Get, ["me"]) => self.me(out),
+            (Method::Get, ["hands"]) => match self.links.list(request.authorization).await {
+                Ok(listed) => reply(out, &listed),
+                Err(error) => {
+                    eprintln!("nanocloud: hands list: {error}");
+                    Err(Fault::Store)
+                }
+            },
             (Method::Get, ["usage"]) => self.usage(query, out).await,
             (Method::Post, ["sessions"]) => self.open_session(host, request, out, sink).await,
             (Method::Get, ["sessions"]) => self.page(query, out).await,
@@ -1713,6 +1690,12 @@ pub(crate) fn session(row: &[Option<String>]) -> Result<Value, Fault> {
         "reasoning_output_tokens": number(row, 18)?,
         "cost_nano_usd": cell(row, 19)?.parse::<u64>().ok(),
     });
+    let hand = cell(row, 20)?;
+    session["hand"] = if hand.is_empty() {
+        Value::Null
+    } else {
+        Value::from(hand)
+    };
     Ok(session)
 }
 
@@ -1869,6 +1852,14 @@ impl sessions::Platform for Engine {
         claimed: Claimed,
     ) -> Boxed<'static, Result<(), String>> {
         Box::pin(self.driving(host, claimed))
+    }
+
+    fn socket(
+        self: Arc<Self>,
+        host: Arc<dyn Host>,
+        stream: nanocode_executor::TcpStream,
+    ) -> Boxed<'static, Option<nanocode_executor::TcpStream>> {
+        Box::pin(Arc::clone(&self.links).socket(host, stream))
     }
 
     fn automate<'a>(&'a self, holding: &'a [(u32, u64)]) -> Boxed<'a, Result<(), StoreError>> {
